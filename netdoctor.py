@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 OK, FAIL, WARN, SKIP = "ok", "fail", "warn", "skip"
+USER_AGENT = "netdoctor/0.1 (+https://github.com/MertLyzon/netdoctor)"
 
 
 @dataclass
@@ -169,7 +170,7 @@ def check_https(url: str = "https://example.com") -> CheckResult:
     label = "HTTPS request"
 
     def head(context):
-        req = urllib.request.Request(url, method="HEAD")
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=5, context=context) as r:
             return r.status
 
@@ -179,7 +180,7 @@ def check_https(url: str = "https://example.com") -> CheckResult:
             return CheckResult("https", label, OK, f"{url} -> HTTP {status}")
         return CheckResult("https", label, FAIL, f"{url} -> HTTP {status}")
     except urllib.error.HTTPError as exc:  # the server answered, so the path works
-        return CheckResult("https", label, OK, f"{url} -> HTTP {exc.code}")
+        return CheckResult("https", label, OK, f"{url} -> server answered (HTTP {exc.code}), so the connection works")
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ssl.SSLCertVerificationError):
             why = getattr(exc.reason, "verify_message", None) or str(exc.reason)

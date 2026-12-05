@@ -4,7 +4,7 @@ A small command-line tool that answers one question: **"my computer has no inter
 
 It checks the network from the bottom up and stops blaming at the first broken layer, the same order an experienced technician would work in: scope, physical/IP, gateway, internet, DNS, application.
 
-- Python 3.8+, **standard library only** (no installs, no API keys)
+- Python 3 (developed on 3.13), **standard library only** (no installs, no API keys)
 - One file, runs on macOS, Linux and Windows
 - Prints a plain-language diagnosis and the next steps to try
 
@@ -36,30 +36,56 @@ Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, so it c
 
 ## Example output
 
-Run in a sandbox where DNS is blocked on purpose, to show a layer-4 diagnosis:
+All outputs below were run on a Mac (Apple Silicon, Python 3.13, home Wi-Fi).
+
+**Everything works**
 
 ```text
 netdoctor: checking the network from the bottom up
 
-  [OK  ] Local IP address           192.0.2.2
-  [WARN] Gateway (router)           no default gateway configured (internet works, so this is probably a detection problem)
+  [OK  ] Local IP address           192.168.1.106
+  [OK  ] Gateway (router)           192.168.1.1 answers ping
   [OK  ] Internet by IP (no DNS)    reached 1.1.1.1:443
-  [FAIL] DNS resolution             cannot resolve example.com ([Errno -2] Name or service not known)
-  [FAIL] HTTPS request              [Errno -2] Name or service not known
+  [OK  ] DNS resolution             example.com -> 172.66.147.243
+  [OK  ] HTTPS request              https://example.com -> HTTP 200
 
-Diagnosis: The internet works by IP but names do not resolve (DNS).
-  1. Flush the DNS cache: resolvectl flush-caches
-  2. Try a public DNS (1.1.1.1 or 8.8.8.8) to see if the configured DNS server is the problem.
-  3. On a company network, check the DNS servers handed out by DHCP and VPN split-DNS.
+Result: All checked layers work.
+  1. If one app still fails, the problem is in the app or its server, not the network.
+  2. Use --tcp host:port to test the exact server and port the app needs.
+```
+
+**A port that is not reachable** (`python3 netdoctor.py --tcp 192.168.1.1:9`)
+
+```text
+  [OK  ] HTTPS request              https://example.com -> HTTP 200
+  [FAIL] TCP 192.168.1.1:9          port is not reachable (closed, blocked or host down)
+
+Diagnosis: The network is fine but TCP 192.168.1.1:9 is not reachable.
+  1. The problem is specific to that service: is it running, listening on that port, and not blocked by a firewall?
+  2. Check the target's IP address (did DHCP change it?) and the port number.
+```
+
+**A broken certificate store**, simulated with `SSL_CERT_FILE=/dev/null SSL_CERT_DIR=/dev/null python3 netdoctor.py`
+
+```text
+  [OK  ] DNS resolution             example.com -> 172.66.147.243
+  [WARN] HTTPS request              connected, but certificate verification failed (unable to get local issuer certificate); system curl fails too
+
+Diagnosis: Certificate verification fails here and in system curl too, so it is not specific to Python.
+  1. Check the system date and time.
+  2. A proxy, VPN or security software may re-sign HTTPS traffic: check that its root certificate is installed.
+  3. Check environment variables that override the certificate store: env | grep -i -E 'ssl_cert|ca_bundle'
 ```
 
 ## Design decisions
 
 - **Bottom-up, first failure wins.** If layer 1 is broken, the higher layers cannot work, so they are skipped instead of producing noise.
 - **Internet is tested by IP, not by name.** That separates "no internet" from "DNS problem", which are often confused.
+- **An HTTP error code still proves the connection works.** Some sites answer 403 to scripts. The tool sends an honest User-Agent and, if the server still answers with a 4xx code, reports it as a working connection with the code spelled out. I found this while recording a demo: a green line that said HTTP 403 looked like an error.
 - **A router that ignores ping is a warning, not a failure.** Many routers block ICMP. If the internet works, the router is fine.
 - **If the gateway lookup fails but the internet works, it is a warning.** The tool should not blame the network for its own detection problem (there is a regression test for this).
 - **A certificate error is not a network failure.** If only certificate verification fails, the tool retries once without verification (diagnostic only, nothing is read). If that connects, the network is fine and the result is a warning about certificates, not a verdict that the web is broken. This came from testing on a real Mac, where the first version reported a network problem although layers 1 to 4 were healthy.
+- **The certificate cross-check uses the system curl.** If curl works, the problem is this Python install's certificate store. If curl fails too, it is not Python-specific, and the tool points at a re-signing proxy, the clock or SSL_CERT_* environment variables. I saw the second case while simulating a broken store with SSL_CERT_FILE=/dev/null: the variable affected curl as well.
 - **The diagnosis is a pure function** (`diagnose(results)`), so it is unit-tested without needing a network.
 
 ## Tests
@@ -73,7 +99,7 @@ python3 -m unittest discover -s tests -v
 | Platform | Status |
 |----------|--------|
 | Linux | developed and tested |
-| macOS | code path implemented (`route`, `ping -W` in ms), needs verification on hardware |
+| macOS | developed and tested on Apple Silicon (Python 3.13) |
 | Windows | code path implemented (`route print`, `ping -n`), needs verification on hardware |
 
 ## Limitations
