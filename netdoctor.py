@@ -23,14 +23,17 @@ import socket
 import ssl
 import subprocess
 import sys
+import textwrap
 import threading
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 OK, FAIL, WARN, SKIP = "ok", "fail", "warn", "skip"
 USER_AGENT = "netdoctor/0.1 (+https://github.com/MertLyzon/netdoctor)"
+DEFAULT_URL = "https://www.gstatic.com/generate_204"  # the standard connectivity-check endpoint
 
 
 @dataclass
@@ -147,8 +150,9 @@ def check_internet() -> CheckResult:
     return CheckResult("internet", label, FAIL, "cannot reach 1.1.1.1:443 or 8.8.8.8:53")
 
 
-def check_dns(name: str = "example.com") -> CheckResult:
+def check_dns(name: Optional[str] = None) -> CheckResult:
     label = "DNS resolution"
+    name = name or urlparse(DEFAULT_URL).hostname
     ip, err = resolve(name)
     if ip:
         return CheckResult("dns", label, OK, f"{name} -> {ip}")
@@ -166,8 +170,9 @@ def curl_ok(url: str) -> Optional[bool]:
         return None
 
 
-def check_https(url: str = "https://example.com") -> CheckResult:
+def check_https(url: str = DEFAULT_URL) -> CheckResult:
     label = "HTTPS request"
+    host = urlparse(url).hostname
 
     def head(context):
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
@@ -177,10 +182,10 @@ def check_https(url: str = "https://example.com") -> CheckResult:
     try:
         status = head(ssl.create_default_context())
         if status < 500:
-            return CheckResult("https", label, OK, f"{url} -> HTTP {status}")
-        return CheckResult("https", label, FAIL, f"{url} -> HTTP {status}")
+            return CheckResult("https", label, OK, f"{host} answered HTTP {status}")
+        return CheckResult("https", label, FAIL, f"{host} answered HTTP {status}")
     except urllib.error.HTTPError as exc:  # the server answered, so the path works
-        return CheckResult("https", label, OK, f"{url} -> server answered (HTTP {exc.code}), so the connection works")
+        return CheckResult("https", label, OK, f"{host} answered HTTP {exc.code}, so the connection works")
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ssl.SSLCertVerificationError):
             why = getattr(exc.reason, "verify_message", None) or str(exc.reason)
@@ -209,14 +214,14 @@ def check_tcp(spec: str) -> CheckResult:
     return CheckResult(f"tcp:{spec}", label, FAIL, "port is not reachable (closed, blocked or host down)")
 
 
-def run_checks(tcp_specs: list) -> list:
+def run_checks(tcp_specs: list, url: str = DEFAULT_URL) -> list:
     results = [check_local_ip()]
     if results[0].status == FAIL:  # nothing above layer 3 can work
         rest = [("gateway", "Gateway (router)"), ("internet", "Internet by IP (no DNS)"),
                 ("dns", "DNS resolution"), ("https", "HTTPS request")]
         rest += [(f"tcp:{s}", f"TCP {s}") for s in tcp_specs]
         return results + [CheckResult(k, label, SKIP, "skipped, fix the layer above first") for k, label in rest]
-    results += [check_gateway(), check_internet(), check_dns(), check_https()]
+    results += [check_gateway(), check_internet(), check_dns(urlparse(url).hostname), check_https(url)]
     gw, net = results[1], results[2]
     if gw.status == FAIL and net.status == OK:  # internet works, so only the gateway lookup failed
         gw.status = WARN
@@ -315,26 +320,40 @@ def paint(text: str, code: str, on: bool) -> str:
     return f"\033[{code}m{text}\033[0m" if on else text
 
 
+def term_width() -> int:
+    return min(shutil.get_terminal_size((100, 24)).columns, 100)
+
+
 def print_report(results: list, diag: Diagnosis, color: bool) -> None:
+    width = term_width()
+    indent = 36  # width of "  [STAT] " plus the label column
     print("netdoctor: checking the network from the bottom up\n")
     for r in results:
-        print(f"  [{paint(SYMBOL[r.status], COLOR[r.status], color)}] {r.label:<26} {r.detail}")
+        lines = textwrap.wrap(r.detail, width=max(20, width - indent), break_long_words=False) or [""]
+        print(f"  [{paint(SYMBOL[r.status], COLOR[r.status], color)}] {r.label:<26} {lines[0]}")
+        for extra in lines[1:]:
+            print(" " * indent + extra)
     print()
     head = "Diagnosis" if diag.layer != "none" else "Result"
-    print(paint(f"{head}: {diag.summary}", "1", color))
+    print(paint(textwrap.fill(f"{head}: {diag.summary}", width=width, break_long_words=False), "1", color))
     for i, step in enumerate(diag.steps, 1):
-        print(f"  {i}. {step}")
+        print(textwrap.fill(f"{i}. {step}", width=width, initial_indent="  ", subsequent_indent="     ",
+                            break_long_words=False, break_on_hyphens=False))
 
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Layered network troubleshooting.")
     p.add_argument("--tcp", action="append", default=[], metavar="HOST:PORT",
                    help="also check that a TCP port is reachable (repeatable)")
+    p.add_argument("--url", default=DEFAULT_URL, metavar="HTTPS_URL",
+                   help="HTTPS address used for the DNS and HTTPS checks (default: %(default)s)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--no-color", action="store_true", help="disable colors")
     args = p.parse_args(argv)
 
-    results = run_checks(args.tcp)
+    if not args.url.startswith("https://"):
+        p.error("--url must start with https://")
+    results = run_checks(args.tcp, args.url)
     diag = diagnose(results)
     if args.json:
         print(json.dumps({"results": [asdict(r) for r in results], "diagnosis": asdict(diag)}, indent=2))

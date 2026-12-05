@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import ssl
 import sys
@@ -123,6 +125,48 @@ class DiagnoseTests(unittest.TestCase):
         self.assertEqual(d.layer, "https_cert")
         self.assertIn("not specific to Python", d.summary)
         self.assertTrue(any("ssl_cert" in step for step in d.steps))
+
+
+    def test_http_error_code_still_means_the_connection_works(self):
+        err = urllib.error.HTTPError("https://example.com", 403, "Forbidden", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            res = netdoctor.check_https()
+        self.assertEqual(res.status, OK)
+        self.assertIn("answered HTTP 403", res.detail)
+
+    def test_request_sends_a_user_agent(self):
+        seen = {}
+
+        def fake_urlopen(req, timeout=None, context=None):
+            seen["ua"] = req.get_header("User-agent")
+            response = mock.MagicMock()
+            response.__enter__.return_value.status = 200
+            return response
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            netdoctor.check_https()
+        self.assertTrue(seen["ua"].startswith("netdoctor/"))
+
+
+    def test_report_lines_are_wrapped_to_the_terminal_width(self):
+        long_detail = "connected, but certificate verification failed (unable to get local issuer certificate); system curl fails too"
+        rs = results(https=WARN)
+        rs[4].detail = long_detail
+        buf = io.StringIO()
+        with mock.patch.object(netdoctor.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))), \
+                contextlib.redirect_stdout(buf):
+            netdoctor.print_report(rs, diagnose(rs), color=False)
+        self.assertTrue(all(len(line) <= 80 for line in buf.getvalue().splitlines()))
+        self.assertIn("system curl fails too", " ".join(buf.getvalue().split()))
+
+    def test_run_checks_passes_the_url_host_to_dns(self):
+        fake = {name: mock.Mock(return_value=CheckResult(key, key, OK)) for name, key in
+                [("check_local_ip", "local_ip"), ("check_gateway", "gateway"), ("check_internet", "internet"),
+                 ("check_dns", "dns"), ("check_https", "https")]}
+        with mock.patch.multiple(netdoctor, **fake):
+            netdoctor.run_checks([], "https://example.org/x")
+        fake["check_dns"].assert_called_once_with("example.org")
+        fake["check_https"].assert_called_once_with("https://example.org/x")
 
 
 if __name__ == "__main__":

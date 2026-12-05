@@ -28,6 +28,7 @@ Most "no internet" tickets are solved by the same short ladder of checks. I wrot
 ```bash
 python3 netdoctor.py                       # run all checks
 python3 netdoctor.py --tcp 192.168.1.50:9100   # also test a specific host and port
+python3 netdoctor.py --url https://example.com   # use another HTTPS address for the DNS and HTTPS checks
 python3 netdoctor.py --json                # machine-readable output
 python3 netdoctor.py --no-color
 ```
@@ -35,6 +36,9 @@ python3 netdoctor.py --no-color
 Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, so it can be used in scripts.
 
 ## Example output
+
+> Note: the outputs below were captured with an earlier version that used `example.com` as the HTTPS target. The current default is `https://www.gstatic.com/generate_204`, so the HTTPS line differs. They will be refreshed.
+
 
 All outputs below were run on a Mac (Apple Silicon, Python 3.13, home Wi-Fi).
 
@@ -81,6 +85,8 @@ Diagnosis: Certificate verification fails here and in system curl too, so it is 
 
 - **Bottom-up, first failure wins.** If layer 1 is broken, the higher layers cannot work, so they are skipped instead of producing noise.
 - **Internet is tested by IP, not by name.** That separates "no internet" from "DNS problem", which are often confused.
+- **The default HTTPS target is a connectivity-check endpoint** (`https://www.gstatic.com/generate_204`), not a normal website. Websites behind bot protection may answer scripts with 403. Use `--url` if your network blocks the default.
+- **Long lines are wrapped to the terminal width**, so the report stays readable in narrow windows and screen recordings.
 - **An HTTP error code still proves the connection works.** Some sites answer 403 to scripts. The tool sends an honest User-Agent and, if the server still answers with a 4xx code, reports it as a working connection with the code spelled out. I found this while recording a demo: a green line that said HTTP 403 looked like an error.
 - **A router that ignores ping is a warning, not a failure.** Many routers block ICMP. If the internet works, the router is fine.
 - **If the gateway lookup fails but the internet works, it is a warning.** The tool should not blame the network for its own detection problem (there is a regression test for this).
