@@ -21,10 +21,12 @@ from datetime import datetime, timezone
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import textwrap
@@ -35,15 +37,18 @@ import urllib.error
 from urllib.parse import urlparse, urlsplit, urlunsplit
 import urllib.request
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 OK, FAIL, WARN, SKIP = "ok", "fail", "warn", "skip"
-USER_AGENT = "netdoctor/1.0 (+https://github.com/MertLyzon/netdoctor)"
+USER_AGENT = "netdoctor/1.1 (+https://github.com/MertLyzon/netdoctor)"
 DEFAULT_URL = "https://www.gstatic.com/generate_204"
 CAPTIVE_URL = "http://connectivitycheck.gstatic.com/generate_204"
 DEFAULT_TIMEOUT = 3.0
 TLS_WARN_DAYS = 14
 IPV6_PROBE_HOST = "2606:4700:4700::1111"
+PUBLIC_DNS_SERVERS = ("1.1.1.1", "8.8.8.8")
+JITTER_WARN_MS = 30.0
+LOSS_WARN_PCT = 10.0
 
 PROXY_ENV_KEYS = (
     "HTTP_PROXY",
@@ -467,6 +472,258 @@ def check_tcp(spec: str, timeout: float = DEFAULT_TIMEOUT) -> CheckResult:
                        latency_ms=ms, meta={"host": host, "port": port})
 
 
+# ------------------------------------------------------------ v1.1 diagnostics
+def _build_dns_query(hostname: str, txid: int) -> bytes:
+    """Build a minimal RFC-1035 DNS A-record query packet (pure stdlib)."""
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(bytes([len(label)]) + label.encode("ascii") for label in hostname.strip(".").split(".")) + b"\x00"
+    question = struct.pack("!HH", 1, 1)  # QTYPE=A, QCLASS=IN
+    return header + qname + question
+
+
+def _skip_dns_name(packet: bytes, offset: int) -> int:
+    while offset < len(packet):
+        length = packet[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + length
+    return offset
+
+
+def _parse_dns_a_records(packet: bytes, expected_txid: int) -> list[str]:
+    """Extract IPv4 A records from a DNS response packet."""
+    if len(packet) < 12:
+        return []
+    txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", packet[:12])
+    if txid != expected_txid or (flags & 0x000F) != 0:
+        return []
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(packet, offset) + 4
+    ips: list[str] = []
+    for _ in range(ancount):
+        if offset >= len(packet):
+            break
+        offset = _skip_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            break
+        rtype, rclass, _, rdlength = struct.unpack("!HHIH", packet[offset : offset + 10])
+        offset += 10
+        rdata = packet[offset : offset + rdlength]
+        offset += rdlength
+        if rtype == 1 and rclass == 1 and len(rdata) == 4:
+            ips.append(socket.inet_ntoa(rdata))
+    return ips
+
+
+def query_dns_udp(hostname: str, server: str, timeout: float = 2.5) -> tuple[list[str], int, str]:
+    """Send a single UDP DNS A query to `server:53` and return (ips, latency_ms, err)."""
+    txid = random.randint(0, 65535)
+    start = time.perf_counter()
+    try:
+        packet = _build_dns_query(hostname, txid)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(packet, (server, 53))
+            resp, _ = sock.recvfrom(512)
+        ms = _elapsed_ms(start)
+        ips = _parse_dns_a_records(resp, txid)
+        if not ips:
+            return [], ms, "no A records returned"
+        return ips, ms, ""
+    except (OSError, ValueError) as exc:
+        return [], _elapsed_ms(start), str(exc)
+
+
+def check_dns_compare(hostname: str, system_ip: Optional[str] = None, timeout: float = 2.5) -> CheckResult:
+    """Compare system DNS resolution against public resolvers (1.1.1.1 & 8.8.8.8)."""
+    label = "DNS compare"
+    answers: dict[str, dict] = {}
+    latencies: list[int] = []
+    for srv in PUBLIC_DNS_SERVERS:
+        ips, ms, err = query_dns_udp(hostname, srv, timeout=timeout)
+        answers[srv] = {"ips": ips, "latency_ms": ms, "err": err}
+        if ips:
+            latencies.append(ms)
+
+    ok_servers = {s: info for s, info in answers.items() if info["ips"]}
+    if not ok_servers:
+        return CheckResult("dns_compare", label, WARN,
+                           "public UDP DNS (1.1.1.1 / 8.8.8.8) blocked or unreachable (firewall may restrict UDP/53)",
+                           meta={"resolvers": answers})
+
+    summary_parts = [f"{s}={info['ips'][0]} ({info['latency_ms']}ms)" for s, info in ok_servers.items()]
+    avg_ms = int(round(sum(latencies) / len(latencies)))
+    public_ips = {ip for info in ok_servers.values() for ip in info["ips"]}
+
+    if not system_ip:
+        return CheckResult(
+            "dns_compare",
+            label,
+            WARN,
+            f"system DNS failed, but public DNS works: {', '.join(summary_parts)}",
+            latency_ms=avg_ms,
+            meta={"resolvers": answers, "system_failed": True},
+        )
+
+    is_private_sys = system_ip.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.",
+                                           "172.2", "172.30.", "172.31.", "127."))
+    if is_private_sys and system_ip not in public_ips:
+        return CheckResult(
+            "dns_compare",
+            label,
+            WARN,
+            f"split-DNS detected: system={system_ip} (private), public: {', '.join(summary_parts)}",
+            latency_ms=avg_ms,
+            meta={"resolvers": answers, "split_dns": True},
+        )
+    return CheckResult(
+        "dns_compare",
+        label,
+        OK,
+        f"public resolvers agree: {', '.join(summary_parts)}",
+        latency_ms=avg_ms,
+        meta={"resolvers": answers},
+    )
+
+
+def _compute_jitter_stats(samples: list[Optional[int]]) -> dict:
+    """Compute min/avg/max RTT, RFC-style consecutive jitter, and packet loss %."""
+    total = len(samples)
+    valid = [s for s in samples if s is not None]
+    lost = total - len(valid)
+    loss_pct = round((lost / total) * 100.0, 1) if total else 0.0
+    if not valid:
+        return {"total": total, "lost": lost, "loss_pct": loss_pct,
+                "min_ms": None, "avg_ms": None, "max_ms": None, "jitter_ms": None}
+    diffs = [abs(valid[i] - valid[i - 1]) for i in range(1, len(valid))]
+    jitter = round(sum(diffs) / len(diffs), 1) if diffs else 0.0
+    return {
+        "total": total,
+        "lost": lost,
+        "loss_pct": loss_pct,
+        "min_ms": min(valid),
+        "avg_ms": round(sum(valid) / len(valid), 1),
+        "max_ms": max(valid),
+        "jitter_ms": jitter,
+    }
+
+
+def check_jitter(host: str = "1.1.1.1", port: int = 443, count: int = 5, timeout: float = DEFAULT_TIMEOUT) -> CheckResult:
+    """Send a short burst of TCP probes to measure jitter and packet loss."""
+    label = "Jitter & loss"
+    count = max(2, min(count, 20))
+    samples: list[Optional[int]] = []
+    for i in range(count):
+        ok, ms, _ = tcp_probe(host, port, timeout=timeout)
+        samples.append(ms if ok else None)
+        if i + 1 < count:
+            time.sleep(0.12)
+    stats = _compute_jitter_stats(samples)
+    if stats["avg_ms"] is None:
+        return CheckResult("jitter", label, FAIL, f"100% loss ({count}/{count} failed) to {host}:{port}", meta=stats)
+    detail = (f"{host}:{port} — min/avg/max {stats['min_ms']}/{stats['avg_ms']}/{stats['max_ms']} ms, "
+              f"jitter {stats['jitter_ms']} ms, loss {stats['loss_pct']}%")
+    status = WARN if (stats["loss_pct"] >= LOSS_WARN_PCT or (stats["jitter_ms"] or 0) >= JITTER_WARN_MS) else OK
+    return CheckResult("jitter", label, status, detail, latency_ms=int(round(stats["avg_ms"])), meta=stats)
+
+
+def _parse_traceroute_output(output: str) -> list[dict]:
+    """Parse macOS/Linux traceroute or Windows tracert output into compact hop dicts."""
+    hops: list[dict] = []
+    for line in output.splitlines():
+        m = re.match(r"^\s*(\d+)\s+(.*)$", line)
+        if not m:
+            continue
+        hop_num = int(m.group(1))
+        rest = m.group(2).strip()
+        if not rest or rest.startswith("*"):
+            hops.append({"hop": hop_num, "ip": "*", "rtt_ms": None})
+            continue
+        ip_m = re.search(r"(\d+\.\d+\.\d+\.\d+|[0-9a-fA-F:]+:[0-9a-fA-F:]+)", rest)
+        rtt_m = re.search(r"([\d.]+)\s*ms", rest)
+        rtt = int(round(float(rtt_m.group(1)))) if rtt_m else None
+        hops.append({"hop": hop_num, "ip": ip_m.group(1) if ip_m else rest.split()[0], "rtt_ms": rtt})
+    return hops
+
+
+def check_trace(target: str = "1.1.1.1", max_hops: int = 8) -> CheckResult:
+    """Run a lightweight OS traceroute and summarize the first hops."""
+    label = f"Path trace ({target})"
+    system = platform.system()
+    if system == "Windows":
+        exe = shutil.which("tracert")
+        cmd = [exe, "-d", "-h", str(max_hops), "-w", "1500", target] if exe else []
+    else:
+        exe = shutil.which("traceroute")
+        cmd = [exe, "-n", "-m", str(max_hops), "-q", "1", "-w", "2", target] if exe else []
+    if not cmd:
+        return CheckResult("trace", label, SKIP, "traceroute/tracert not installed on this system")
+    start = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(12, max_hops * 2 + 4))
+        hops = _parse_traceroute_output(proc.stdout or "")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return CheckResult("trace", label, WARN, f"trace failed ({exc})", latency_ms=_elapsed_ms(start))
+
+    if not hops:
+        return CheckResult("trace", label, WARN, "no hops parsed from traceroute output", latency_ms=_elapsed_ms(start))
+
+    responded = [h for h in hops if h["ip"] != "*"]
+    chain = " -> ".join(f"{h['ip']}({h['rtt_ms']}ms)" if h["rtt_ms"] is not None else h["ip"] for h in hops[:6])
+    if len(hops) > 6:
+        chain += f" -> ... ({len(hops)} hops)"
+    return CheckResult("trace", label, OK if responded else WARN, chain,
+                       latency_ms=_elapsed_ms(start), meta={"hops": hops})
+
+
+def diff_snapshots(baseline: dict, current: dict) -> list[dict]:
+    """Compare a saved netdoctor --json baseline against a current report payload."""
+    changes: list[dict] = []
+    b_by = {r["key"]: r for r in baseline.get("results", [])}
+    c_by = {r["key"]: r for r in current.get("results", [])}
+
+    for key in list(b_by.keys()) + [k for k in c_by.keys() if k not in b_by]:
+        b = b_by.get(key)
+        c = c_by.get(key)
+        if b and not c:
+            changes.append({"key": key, "kind": "removed", "detail": f"{b['label']} not present in current run"})
+            continue
+        if c and not b:
+            changes.append({"key": key, "kind": "added", "detail": f"{c['label']} added ({c['status'].upper()})"})
+            continue
+        if b["status"] != c["status"]:
+            changes.append({
+                "key": key,
+                "kind": "status",
+                "detail": f"{c['label']}: status {b['status'].upper()} -> {c['status'].upper()}",
+            })
+        if key in ("local_ip", "gateway") and b.get("detail") != c.get("detail"):
+            changes.append({
+                "key": key,
+                "kind": "value",
+                "detail": f"{c['label']}: '{b.get('detail', '')}' -> '{c.get('detail', '')}'",
+            })
+        b_lat, c_lat = b.get("latency_ms"), c.get("latency_ms")
+        if b_lat is not None and c_lat is not None and c_lat - b_lat >= 50 and c_lat >= max(1, b_lat) * 2:
+            changes.append({
+                "key": key,
+                "kind": "latency",
+                "detail": f"{c['label']}: latency jumped {b_lat}ms -> {c_lat}ms (+{c_lat - b_lat}ms)",
+            })
+        b_iss = (b.get("meta") or {}).get("issuer")
+        c_iss = (c.get("meta") or {}).get("issuer")
+        if b_iss and c_iss and b_iss != c_iss:
+            changes.append({
+                "key": key,
+                "kind": "tls_issuer",
+                "detail": f"{c['label']}: TLS issuer changed '{b_iss}' -> '{c_iss}'",
+            })
+    return changes
+
+
 def _run_tcp_checks(tcp_specs: list, timeout: float) -> list[CheckResult]:
     if not tcp_specs:
         return []
@@ -487,6 +744,10 @@ def run_checks(
     timeout: float = DEFAULT_TIMEOUT,
     check_v6: bool = False,
     run_all: bool = False,
+    dns_compare: bool = False,
+    jitter: bool = False,
+    burst: int = 5,
+    trace: bool = False,
 ) -> list:
     results = [check_local_ip()]
     if results[0].status == FAIL and not run_all:  # nothing above layer 3 can work
@@ -519,8 +780,16 @@ def run_checks(
                 https_res.meta["captive_portal"] = portal
                 https_res.detail += f"; captive portal detected ({portal})"
         results.extend([dns_res, https_res])
+        if dns_compare or dns_res.status == FAIL:
+            # Automatically compare public DNS when requested or when system DNS failed
+            if dns_compare:
+                results.append(check_dns_compare(host, system_ip=dns_res.meta.get("ip"), timeout=min(timeout, 3.0)))
         if check_v6:
             results.append(check_ipv6(host, timeout=timeout))
+        if jitter:
+            results.append(check_jitter(count=burst, timeout=timeout))
+        if trace:
+            results.append(check_trace(target="1.1.1.1"))
 
     # Always run --tcp checks even if WAN is down so LAN printers/POS can still be verified
     results.extend(_run_tcp_checks(tcp_specs, timeout=timeout))
@@ -612,6 +881,12 @@ def diagnose(results: list, system: Optional[str] = None) -> Diagnosis:
             return Diagnosis(r.key, f"The network is fine but {r.label} is not reachable.", [
                 "The problem is specific to that service: is it running, listening on that port, and not blocked by a firewall?",
                 "Check the target's IP address (did DHCP change it?) and the port number."])
+    jit = by.get("jitter")
+    if jit and jit.status in (WARN, FAIL):
+        return Diagnosis("jitter", f"The network connects, but stability is degraded ({jit.detail}).", [
+            "Check for Wi-Fi interference, weak signal, or saturated uplink bandwidth.",
+            "Test over Ethernet to separate Wi-Fi instability from router/ISP congestion.",
+            "Run --trace to inspect which hop introduces latency spikes."])
     note = " (the router just does not answer ping, which is common)" if gw and gw.status == WARN else ""
     return Diagnosis("none", f"All checked layers work{note}.", [
         "If one app still fails, the problem is in the app or its server, not the network.",
@@ -825,6 +1100,28 @@ def watch_loop(
     return last_exit
 
 
+def build_report_payload(results: list, diag: Diagnosis, proxy_env: Optional[dict] = None) -> dict:
+    return {
+        "version": __version__,
+        "timestamp": _now_iso(),
+        "hostname": socket.gethostname(),
+        "platform": f"{platform.system()} {platform.release()}",
+        "proxy_env": proxy_env or {},
+        "results": [asdict(r) for r in results],
+        "diagnosis": asdict(diag),
+    }
+
+
+def print_diff(changes: list[dict], baseline_path: str, color: bool) -> None:
+    print(f"\nDiff vs baseline ({baseline_path}):")
+    if not changes:
+        print(f"  [{paint('OK  ', COLOR[OK], color)}] No significant changes detected.")
+        return
+    for ch in changes:
+        badge = paint("DIFF", COLOR[WARN], color)
+        print(f"  [{badge}] {ch['detail']}")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Layered network troubleshooting (zero dependencies).")
     p.add_argument("--tcp", action="append", default=[], metavar="HOST:PORT",
@@ -836,8 +1133,20 @@ def main(argv=None) -> int:
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
                    help="network probe timeout in seconds, 0.5..30 (default: %(default)s)")
     p.add_argument("--ipv6", action="store_true", help="include optional IPv6 dual-stack check")
+    p.add_argument("--dns-compare", action="store_true",
+                   help="compare system DNS against public UDP resolvers (1.1.1.1, 8.8.8.8)")
+    p.add_argument("--jitter", action="store_true",
+                   help="run a short burst probe to measure RTT jitter and packet loss")
+    p.add_argument("--burst", type=int, default=5, metavar="N",
+                   help="probe count for --jitter, 2..20 (default: %(default)s)")
+    p.add_argument("--trace", action="store_true",
+                   help="include a lightweight OS traceroute/tracert hop summary")
     p.add_argument("--all", action="store_true", dest="run_all",
                    help="run all checks without skipping higher layers on failure")
+    p.add_argument("--save", metavar="FILE",
+                   help="save the full JSON diagnostic snapshot to FILE as a baseline")
+    p.add_argument("--diff", metavar="FILE",
+                   help="compare current results against a saved baseline JSON file")
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
     p.add_argument("--jsonl", action="store_true",
                    help="single-line JSONL output compatible with ticket-lens")
@@ -858,6 +1167,8 @@ def main(argv=None) -> int:
         p.error("--timeout must be between 0.5 and 30.0 seconds")
     if args.watch is not None and args.watch < 1.0:
         p.error("--watch interval must be at least 1.0 second")
+    if args.burst < 2 or args.burst > 20:
+        p.error("--burst must be between 2 and 20")
 
     tcp_specs = list(args.tcp)
     if args.targets:
@@ -881,26 +1192,55 @@ def main(argv=None) -> int:
         )
 
     proxy_env = detect_proxy_env()
-    results = run_checks(tcp_specs, args.url, timeout=args.timeout, check_v6=args.ipv6, run_all=args.run_all)
+    results = run_checks(
+        tcp_specs,
+        args.url,
+        timeout=args.timeout,
+        check_v6=args.ipv6,
+        run_all=args.run_all,
+        dns_compare=args.dns_compare,
+        jitter=args.jitter,
+        burst=args.burst,
+        trace=args.trace,
+    )
     diag = diagnose(results)
+    payload = build_report_payload(results, diag, proxy_env=proxy_env)
+
+    diff_changes: Optional[list[dict]] = None
+    if args.diff:
+        try:
+            with open(args.diff, "r", encoding="utf-8") as handle:
+                baseline = json.load(handle)
+            diff_changes = diff_snapshots(baseline, payload)
+            payload["diff"] = diff_changes
+        except (OSError, ValueError) as exc:
+            p.error(f"cannot read --diff baseline: {exc}")
+
+    if args.save:
+        try:
+            with open(args.save, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2)
+                handle.write("\n")
+        except OSError as exc:
+            p.error(f"cannot write --save snapshot: {exc}")
 
     if args.jsonl:
         print(format_ticket_lens_jsonl(results, diag, site_id=args.site))
     elif args.json:
-        payload = {
-            "version": __version__,
-            "timestamp": _now_iso(),
-            "hostname": socket.gethostname(),
-            "platform": f"{platform.system()} {platform.release()}",
-            "proxy_env": proxy_env,
-            "results": [asdict(r) for r in results],
-            "diagnosis": asdict(diag),
-        }
         print(json.dumps(payload, indent=2))
     elif args.markdown:
         print(format_markdown(results, diag, proxy_env=proxy_env), end="")
+        if diff_changes is not None:
+            print(f"\n**Diff vs `{args.diff}`:**")
+            if not diff_changes:
+                print("- No significant changes detected.")
+            else:
+                for ch in diff_changes:
+                    print(f"- {ch['detail']}")
     else:
         print_report(results, diag, color, proxy_env=proxy_env)
+        if diff_changes is not None:
+            print_diff(diff_changes, args.diff, color)
     return 0 if diag.layer == "none" else 1
 
 

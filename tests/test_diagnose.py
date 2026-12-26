@@ -368,5 +368,105 @@ class V1FeatureTests(unittest.TestCase):
         self.assertIsNone(netdoctor._parse_ping_rtt_ms("Request timeout for icmp_seq 0"))
 
 
+class V11FeatureTests(unittest.TestCase):
+    def test_dns_udp_query_and_response_parser(self):
+        query = netdoctor._build_dns_query("example.com", txid=0x1234)
+        self.assertEqual(query[:2], b"\x12\x34")
+        # Construct a valid DNS response for example.com -> 93.184.216.34
+        header = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        question = query[12:]
+        answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x5d\xb8\xd8\x22"
+        ips = netdoctor._parse_dns_a_records(header + question + answer, expected_txid=0x1234)
+        self.assertEqual(ips, ["93.184.216.34"])
+        self.assertEqual(netdoctor._parse_dns_a_records(header + question + answer, expected_txid=0x9999), [])
+
+    def test_dns_compare_detects_split_dns_and_system_failure(self):
+        with mock.patch.object(netdoctor, "query_dns_udp", return_value=(["93.184.216.34"], 11, "")):
+            res_split = netdoctor.check_dns_compare("intranet.corp", system_ip="10.0.5.12")
+            self.assertEqual(res_split.status, WARN)
+            self.assertIn("split-DNS", res_split.detail)
+
+            res_sys_fail = netdoctor.check_dns_compare("example.com", system_ip=None)
+            self.assertEqual(res_sys_fail.status, WARN)
+            self.assertIn("system DNS failed", res_sys_fail.detail)
+
+            res_ok = netdoctor.check_dns_compare("example.com", system_ip="93.184.216.34")
+            self.assertEqual(res_ok.status, OK)
+
+    def test_compute_jitter_stats_and_diagnosis(self):
+        stats = netdoctor._compute_jitter_stats([10, 14, 12, None, 20])
+        self.assertEqual(stats["lost"], 1)
+        self.assertEqual(stats["loss_pct"], 20.0)
+        self.assertEqual(stats["min_ms"], 10)
+        self.assertEqual(stats["max_ms"], 20)
+        self.assertEqual(stats["jitter_ms"], 4.7)
+
+        rs = results() + [CheckResult("jitter", "Jitter & loss", WARN, "loss 20.0%", latency_ms=14)]
+        d = diagnose(rs)
+        self.assertEqual(d.layer, "jitter")
+        self.assertIn("stability is degraded", d.summary)
+
+    def test_parse_traceroute_output_macos_and_windows(self):
+        mac_out = (
+            "traceroute to 1.1.1.1 (1.1.1.1), 8 hops max, 40 byte packets\n"
+            " 1  192.168.1.1  3.412 ms\n"
+            " 2  *\n"
+            " 3  1.1.1.1  11.9 ms\n"
+        )
+        hops = netdoctor._parse_traceroute_output(mac_out)
+        self.assertEqual(hops, [
+            {"hop": 1, "ip": "192.168.1.1", "rtt_ms": 3},
+            {"hop": 2, "ip": "*", "rtt_ms": None},
+            {"hop": 3, "ip": "1.1.1.1", "rtt_ms": 12},
+        ])
+
+        win_out = (
+            "Tracing route to 1.1.1.1 over a maximum of 8 hops:\n"
+            "  1     2 ms     2 ms     1 ms  10.0.0.1\n"
+            "  2     *        *        *     Request timed out.\n"
+        )
+        whops = netdoctor._parse_traceroute_output(win_out)
+        self.assertEqual(whops[0]["ip"], "10.0.0.1")
+        self.assertEqual(whops[0]["rtt_ms"], 2)
+        self.assertEqual(whops[1]["ip"], "*")
+
+    def test_diff_snapshots_detects_status_ip_latency_and_issuer_changes(self):
+        base = {
+            "results": [
+                {"key": "local_ip", "label": "Local IP", "status": OK, "detail": "192.168.1.10", "latency_ms": None, "meta": {}},
+                {"key": "https", "label": "HTTPS", "status": OK, "detail": "HTTP 204", "latency_ms": 20, "meta": {"issuer": "DigiCert"}},
+                {"key": "tcp:10.0.0.5:9100", "label": "TCP 10.0.0.5:9100", "status": OK, "detail": "ok", "latency_ms": 5, "meta": {}},
+            ]
+        }
+        curr = {
+            "results": [
+                {"key": "local_ip", "label": "Local IP", "status": OK, "detail": "192.168.1.99", "latency_ms": None, "meta": {}},
+                {"key": "https", "label": "HTTPS", "status": OK, "detail": "HTTP 204", "latency_ms": 140, "meta": {"issuer": "CorpProxyCA"}},
+                {"key": "tcp:10.0.0.5:9100", "label": "TCP 10.0.0.5:9100", "status": FAIL, "detail": "closed", "latency_ms": 3000, "meta": {}},
+            ]
+        }
+        changes = netdoctor.diff_snapshots(base, curr)
+        kinds = {c["kind"] for c in changes}
+        self.assertEqual(kinds, {"value", "latency", "tls_issuer", "status"})
+
+    def test_cli_save_and_diff_roundtrip(self):
+        rs = results()
+        rs[2].latency_ms = 12
+        with tempfile.TemporaryDirectory() as td:
+            snap = os.path.join(td, "baseline.json")
+            with mock.patch.object(netdoctor, "run_checks", return_value=rs), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc1 = netdoctor.main(["--save", snap, "--no-color"])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(os.path.exists(snap))
+
+            buf = io.StringIO()
+            with mock.patch.object(netdoctor, "run_checks", return_value=rs), \
+                    contextlib.redirect_stdout(buf):
+                rc2 = netdoctor.main(["--diff", snap, "--no-color"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("No significant changes detected.", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

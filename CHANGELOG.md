@@ -2,6 +2,12 @@
 
 All notable changes to **netdoctor** are documented here.
 
+## [1.1.0] — 2026-12-26
+- **DNS comparison & split-DNS detection (`--dns-compare`):** Pure-Python RFC-1035 UDP DNS A-record query against `1.1.1.1` and `8.8.8.8` (no `dig`/`nslookup` required) to isolate broken local DNS servers or split-horizon internal DNS.
+- **Jitter & packet loss burst probe (`--jitter [--burst N]`):** Measures min/avg/max RTT, consecutive jitter (ms), and packet loss (%) to catch unstable connections that pass a single check.
+- **Lightweight path hop summary (`--trace`):** Runs OS-native `traceroute`/`tracert` (first 8 hops) and formats a compact hop chain.
+- **Baseline snapshot diffing (`--save FILE` / `--diff FILE`):** Save a known-good JSON baseline and compare later runs to highlight status regressions, IP/gateway shifts, TLS issuer changes, and latency spikes.
+
 ## [1.0.0] — 2026-12-26
 - **Per-layer latency measurements:** RTT in milliseconds for gateway ping, IP reachability, DNS resolution, HTTPS requests, IPv6, and TCP probes.
 - **TLS certificate expiry & issuer check:** Warns when certificates are expired or expiring within 14 days while preserving system `curl` cross-checking.

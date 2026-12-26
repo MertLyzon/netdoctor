@@ -80,6 +80,19 @@ netdoctor --watch 5 --count 12
 # Include optional IPv6 dual-stack check
 netdoctor --ipv6
 
+# Compare system DNS against public UDP resolvers (1.1.1.1 & 8.8.8.8)
+netdoctor --dns-compare
+
+# Measure jitter & packet loss across a 5-probe burst (catches choppy Wi-Fi/VoIP)
+netdoctor --jitter --burst 8
+
+# Include a lightweight first-8-hop path trace
+netdoctor --trace
+
+# Save a known-good baseline and diff against it later when something breaks
+netdoctor --save baseline.json
+netdoctor --diff baseline.json
+
 # Force all checks without short-circuiting on failure
 netdoctor --all --timeout 5
 
@@ -109,6 +122,12 @@ Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, making 
 | `--url HTTPS_URL` | Custom HTTPS endpoint for DNS/HTTPS checks (default: `gstatic.com/generate_204`) |
 | `--timeout SECONDS` | Probe timeout between `0.5` and `30.0` seconds (default: `3.0`) |
 | `--ipv6` | Include optional IPv6 dual-stack check (`WARN` only on unavailability) |
+| `--dns-compare` | Compare system DNS against public UDP resolvers (`1.1.1.1`, `8.8.8.8`) |
+| `--jitter` | Run a burst probe to measure min/avg/max RTT, jitter (ms), and loss (%) |
+| `--burst N` | Number of probes for `--jitter` (`2..20`, default `5`) |
+| `--trace` | Include lightweight OS `traceroute` / `tracert` hop summary |
+| `--save FILE` | Save the full JSON snapshot to `FILE` as a known-good baseline |
+| `--diff FILE` | Compare the current run against a saved baseline JSON file |
 | `--all` | Run all checks without skipping higher layers on failure |
 | `--watch SECONDS` | Repeat checks continuously every N seconds (`>= 1.0`) |
 | `--count N` | Stop `--watch` after N runs |

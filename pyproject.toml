@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netdoctor"
-version = "1.0.0"
+version = "1.1.0"
 description = "Layered network troubleshooting CLI: find the first broken layer in seconds. Single file, Python stdlib only."
 readme = "README.md"
 requires-python = ">=3.10"
