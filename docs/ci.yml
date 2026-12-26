@@ -18,9 +18,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
-      - name: Check CLI help and version
+      - name: Run unit tests (strict warnings)
+        run: python -W error -m unittest discover -s tests -v
+      - name: Check CLI version and help
         run: |
           python netdoctor.py --version
           python netdoctor.py --help
+      - name: Live OS smoke test (terminal, markdown, jsonl)
+        run: |
+          python netdoctor.py --no-color
+          python netdoctor.py --markdown
+          python netdoctor.py --jsonl --site CI
