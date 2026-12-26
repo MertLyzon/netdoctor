@@ -30,9 +30,9 @@
   <!-- Left Column: Brand & Positioning -->
   <g transform="translate(54, 62)">
     <!-- Version pill -->
-    <rect x="0" y="0" width="246" height="28" rx="14" fill="#18181c" stroke="#ffffff" stroke-opacity="0.1"/>
+    <rect x="0" y="0" width="268" height="28" rx="14" fill="#18181c" stroke="#ffffff" stroke-opacity="0.1"/>
     <circle cx="16" cy="14" r="4" fill="#10b981"/>
-    <text x="29" y="18.5" fill="#d4d4d8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.5">v1.1.0 · SINGLE FILE · ZERO DEPS</text>
+    <text x="29" y="18.5" fill="#d4d4d8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.5">v1.2.0 · CLI + OPTIONAL WEB UI</text>
 
     <!-- Title -->
     <text x="0" y="92" fill="#fafafa" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="58" font-weight="800" letter-spacing="-2">netdoctor</text>
@@ -69,7 +69,7 @@
       <line x1="0" y1="0" x2="422" y2="0" stroke="#ffffff" stroke-opacity="0.08"/>
       <text x="0" y="30" fill="#d4d4d8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13" font-weight="500">macOS · Linux · Windows CI</text>
       <text x="172" y="30" fill="#10b981" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13" font-weight="700">✓</text>
-      <text x="194" y="30" fill="#8a8a96" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13">·  43 tests · Python stdlib</text>
+      <text x="194" y="30" fill="#8a8a96" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13">·  55 tests · Python stdlib</text>
 
       <text x="0" y="58" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">github.com/MertLyzon/netdoctor</text>
     </g>

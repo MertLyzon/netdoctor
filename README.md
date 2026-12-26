@@ -12,7 +12,7 @@ Local IP (DHCP) → Gateway → Internet by IP → DNS → HTTPS / TLS / Captive
 - **Cross-platform:** macOS, Linux, and Windows
 - **Built for real tickets:** plain-language diagnosis, next steps, latency per layer, `--markdown`, `--json`, and `--jsonl` output for [`ticket-lens`](https://github.com/MertLyzon/ticket-lens)
 
-![netdoctor v1.1.0 banner](assets/netdoctor-banner.svg)
+![netdoctor v1.2.0 banner](assets/netdoctor-banner.svg)
 
 ---
 
@@ -41,7 +41,11 @@ python3 netdoctor.py
 
 ### Option B: Optional Visual Web UI (All IT Users)
 
-Clone the repository or install locally, then launch the visual dashboard in your browser:
+Download **`netdoctor-ui-v1.2.0.zip`** from the [latest Release Assets](https://github.com/MertLyzon/netdoctor/releases/latest), unzip it, and run:
+- **Windows:** double-click `Start-UI.bat`
+- **macOS / Linux:** run `sh start-ui.sh`
+
+Or clone the repository and launch directly:
 
 ```bash
 python3 netdoctor.py --ui
