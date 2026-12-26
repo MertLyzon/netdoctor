@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "netdoctor"
+version = "1.0.0"
+description = "Layered network troubleshooting CLI: find the first broken layer in seconds. Single file, Python stdlib only."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mert Aytürk" }]
+keywords = ["cli", "networking", "troubleshooting", "diagnostics", "dns", "tls", "it-ops", "sysadmin"]
+
+[project.urls]
+Homepage = "https://github.com/MertLyzon/netdoctor"
+Repository = "https://github.com/MertLyzon/netdoctor"
+Issues = "https://github.com/MertLyzon/netdoctor/issues"
+
+[project.scripts]
+netdoctor = "netdoctor:main"
+
+[tool.setuptools]
+py-modules = ["netdoctor"]

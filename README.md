@@ -1,98 +1,135 @@
 # netdoctor
 
-A small command-line tool that answers one question: **"my computer has no internet, which layer is broken?"**
+**Find the first broken network layer in seconds.**
 
-It checks the network from the bottom up and stops blaming at the first broken layer, the same order an experienced technician would work in: scope, physical/IP, gateway, internet, DNS, application.
+`netdoctor` is a single-file, zero-dependency Python CLI that checks your network from the bottom up — the exact order an experienced technician follows — and stops blaming at the first broken layer:
 
-- Python 3 (developed on 3.13), **standard library only** (no installs, no API keys)
-- One file, runs on macOS, Linux and Windows
-- Prints a plain-language diagnosis and the next steps to try
+```text
+Local IP (DHCP) → Gateway → Internet by IP → DNS → HTTPS / TLS / Captive Portal → IPv6 (optional) → TCP Ports
+```
 
-## Why it exists
+- **Python 3.10+, standard library only** — no `pip install`, no API keys, works offline
+- **Cross-platform:** macOS, Linux, and Windows
+- **Built for real tickets:** plain-language diagnosis, next steps, latency per layer, `--markdown`, `--json`, and `--jsonl` output for [`ticket-lens`](https://github.com/MertLyzon/ticket-lens)
 
-Most "no internet" tickets are solved by the same short ladder of checks. I wrote the ladder down as code so it runs in seconds, gives the same answer every time, and produces a result I can paste into a ticket.
+![netdoctor overview card](netdoctor-card-v2.png)
 
-## What it checks
+---
 
-| # | Layer | How | Typical failure it catches |
-|---|-------|-----|----------------------------|
-| 1 | Local IP | which address the PC would use | no interface, or a **169.254.x.x** address (DHCP did not answer) |
-| 2 | Gateway | default route lookup + ping | no default gateway, router unreachable |
-| 3 | Internet by IP | TCP connect to 1.1.1.1:443 / 8.8.8.8:53 | modem/WAN/ISP problem, outbound firewall |
-| 4 | DNS | resolve example.com with a timeout | wrong or dead DNS server |
-| 5 | HTTPS | HEAD request with certificate checks | proxy, VPN, captive portal, wrong system clock, certificate store problems |
-| 6 | TCP (optional) | `--tcp host:port` | "network is fine, but my printer/POS/server port is not reachable" |
+## Why `netdoctor`? (And how it fits alongside classic tools)
 
-## Usage
+| Tool | Best at | Where `netdoctor` fits |
+|---|---|---|
+| `ping` / `gping` | Continuous ICMP latency & spikes | Checks reachability *without* assuming ICMP is allowed or DNS works |
+| `mtr` / `trippy` | Hop-by-hop packet loss & ECMP routes | Use **after** `netdoctor` isolates the problem beyond your router |
+| `dig` / `doggo` | Deep DNS records (DoH, DoT, split-DNS) | Use **after** `netdoctor` confirms DNS (not IP/DHCP) is the broken layer |
+| **`netdoctor`** | **First 10-second triage ladder** | Answers *"which layer broke first?"* and prints a ticket-ready diagnosis |
+
+---
+
+## Quickstart
+
+Run directly as a single file:
 
 ```bash
-python3 netdoctor.py                       # run all checks
-python3 netdoctor.py --tcp 192.168.1.50:9100   # also test a specific host and port
-python3 netdoctor.py --url https://example.com   # use another HTTPS address for the DNS and HTTPS checks
-python3 netdoctor.py --json                # machine-readable output
-python3 netdoctor.py --no-color
+python3 netdoctor.py
 ```
 
-Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, so it can be used in scripts.
+Or install as a global CLI command with `pip` or `pipx`:
 
-## Example output
-
-> Note: the outputs below were captured with an earlier version that used `example.com` as the HTTPS target. The current default is `https://www.gstatic.com/generate_204`, so the HTTPS line differs. They will be refreshed.
-
-
-All outputs below were run on a Mac (Apple Silicon, Python 3.13, home Wi-Fi).
-
-**Everything works**
-
-```text
-netdoctor: checking the network from the bottom up
-
-  [OK  ] Local IP address           192.168.1.106
-  [OK  ] Gateway (router)           192.168.1.1 answers ping
-  [OK  ] Internet by IP (no DNS)    reached 1.1.1.1:443
-  [OK  ] DNS resolution             example.com -> 172.66.147.243
-  [OK  ] HTTPS request              https://example.com -> HTTP 200
-
-Result: All checked layers work.
-  1. If one app still fails, the problem is in the app or its server, not the network.
-  2. Use --tcp host:port to test the exact server and port the app needs.
+```bash
+pip install .
+# or: pipx install .
+netdoctor --version
 ```
 
-**A port that is not reachable** (`python3 netdoctor.py --tcp 192.168.1.1:9`)
+---
 
-```text
-  [OK  ] HTTPS request              https://example.com -> HTTP 200
-  [FAIL] TCP 192.168.1.1:9          port is not reachable (closed, blocked or host down)
+## What It Checks
 
-Diagnosis: The network is fine but TCP 192.168.1.1:9 is not reachable.
-  1. The problem is specific to that service: is it running, listening on that port, and not blocked by a firewall?
-  2. Check the target's IP address (did DHCP change it?) and the port number.
+| # | Layer | How | Typical failure it catches |
+|---|---|---|---|
+| 1 | **Local IP** | UDP route lookup (no packet sent) | No interface, or `169.254.x.x` (DHCP did not answer) |
+| 2 | **Gateway** | Default route lookup + ping RTT | Missing gateway, unreachable router (ICMP-blocked routers warn only) |
+| 3 | **Internet by IP** | TCP connect to `1.1.1.1:443` / `8.8.8.8:53` | WAN/ISP outage or outbound firewall block |
+| 4 | **DNS** | Hard-timeout IPv4 lookup + latency | Dead/wrong DNS server or VPN split-DNS issue |
+| 5 | **HTTPS & TLS** | `HEAD` request, cert expiry (`<14d`), `curl` cross-check | Proxy/VPN TLS inspection, wrong clock, expired cert, captive portal |
+| 6 | **IPv6** *(`--ipv6`)* | Local IPv6 route, `2606:4700:4700::1111:443`, `AAAA` | Dual-stack diagnostics without falsely failing IPv4 |
+| 7 | **TCP** *(`--tcp` / `--targets`)* | Concurrent `host:port` probes (IPv4 & `[::1]:443`) | Unreachable printer (`9100`), POS terminal (`8443`), DB, or API port |
+
+---
+
+## Practical Recipes
+
+```bash
+# Default bottom-up check with per-layer latency
+netdoctor
+
+# Check specific LAN devices (printers, POS, internal services) in parallel
+netdoctor --tcp 192.168.1.50:9100 --tcp 10.10.20.15:8443
+
+# Load targets from a file (one host:port per line, # comments supported)
+netdoctor --targets site-endpoints.txt
+
+# Copy a clean Markdown report straight into a support ticket
+netdoctor --markdown --tcp 192.168.1.50:9100
+
+# Watch a flaky connection every 5 seconds for 12 runs (shows state changes & min/avg/max RTT)
+netdoctor --watch 5 --count 12
+
+# Include optional IPv6 dual-stack check
+netdoctor --ipv6
+
+# Force all checks without short-circuiting on failure
+netdoctor --all --timeout 5
+
+# Machine-readable JSON (includes version, hostname, platform, redacted proxy_env)
+netdoctor --json
 ```
 
-**A broken certificate store**, simulated with `SSL_CERT_FILE=/dev/null SSL_CERT_DIR=/dev/null python3 netdoctor.py`
+### Pipe Straight into `ticket-lens`
 
-```text
-  [OK  ] DNS resolution             example.com -> 172.66.147.243
-  [WARN] HTTPS request              connected, but certificate verification failed (unable to get local issuer certificate); system curl fails too
+`netdoctor --jsonl --site <SITE_ID>` emits a single JSON line matching [`ticket-lens`](https://github.com/MertLyzon/ticket-lens)'s `net_checks` schema:
 
-Diagnosis: Certificate verification fails here and in system curl too, so it is not specific to Python.
-  1. Check the system date and time.
-  2. A proxy, VPN or security software may re-sign HTTPS traffic: check that its root certificate is installed.
-  3. Check environment variables that override the certificate store: env | grep -i -E 'ssl_cert|ca_bundle'
+```bash
+python3 netdoctor.py --jsonl --site STORE-004 >> netdoctor_logs.jsonl
+python3 /path/to/ticket-lens/run.py import-netdoctor netdoctor_logs.jsonl
 ```
 
-## Design decisions
+Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, making it easy to wire into scripts, cron jobs, or monitoring checks.
 
-- **Bottom-up, first failure wins.** If layer 1 is broken, the higher layers cannot work, so they are skipped instead of producing noise.
-- **Internet is tested by IP, not by name.** That separates "no internet" from "DNS problem", which are often confused.
-- **The default HTTPS target is a connectivity-check endpoint** (`https://www.gstatic.com/generate_204`), not a normal website. Websites behind bot protection may answer scripts with 403. Use `--url` if your network blocks the default.
-- **Long lines are wrapped to the terminal width**, so the report stays readable in narrow windows and screen recordings.
-- **An HTTP error code still proves the connection works.** Some sites answer 403 to scripts. The tool sends an honest User-Agent and, if the server still answers with a 4xx code, reports it as a working connection with the code spelled out. I found this while recording a demo: a green line that said HTTP 403 looked like an error.
-- **A router that ignores ping is a warning, not a failure.** Many routers block ICMP. If the internet works, the router is fine.
-- **If the gateway lookup fails but the internet works, it is a warning.** The tool should not blame the network for its own detection problem (there is a regression test for this).
-- **A certificate error is not a network failure.** If only certificate verification fails, the tool retries once without verification (diagnostic only, nothing is read). If that connects, the network is fine and the result is a warning about certificates, not a verdict that the web is broken. This came from testing on a real Mac, where the first version reported a network problem although layers 1 to 4 were healthy.
-- **The certificate cross-check uses the system curl.** If curl works, the problem is this Python install's certificate store. If curl fails too, it is not Python-specific, and the tool points at a re-signing proxy, the clock or SSL_CERT_* environment variables. I saw the second case while simulating a broken store with SSL_CERT_FILE=/dev/null: the variable affected curl as well.
-- **The diagnosis is a pure function** (`diagnose(results)`), so it is unit-tested without needing a network.
+---
+
+## CLI Reference
+
+| Flag | Description |
+|---|---|
+| `--tcp HOST:PORT` | Check TCP reachability (repeatable; supports `[ipv6]:port`, validates `1..65535`) |
+| `--targets FILE` | Read `host:port` targets from a file (`#` comments and blank lines ignored) |
+| `--url HTTPS_URL` | Custom HTTPS endpoint for DNS/HTTPS checks (default: `gstatic.com/generate_204`) |
+| `--timeout SECONDS` | Probe timeout between `0.5` and `30.0` seconds (default: `3.0`) |
+| `--ipv6` | Include optional IPv6 dual-stack check (`WARN` only on unavailability) |
+| `--all` | Run all checks without skipping higher layers on failure |
+| `--watch SECONDS` | Repeat checks continuously every N seconds (`>= 1.0`) |
+| `--count N` | Stop `--watch` after N runs |
+| `--json` | Full structured JSON report with metadata and redacted `proxy_env` |
+| `--jsonl` | Single-line JSONL record compatible with `ticket-lens` |
+| `--site SITE_ID` | Site tag used with `--jsonl` (default: `LOCAL`) |
+| `--markdown` | Ticket-ready Markdown report table + diagnosis |
+| `--no-color` | Disable ANSI colors |
+| `--version` | Show version and exit |
+
+---
+
+## Design Decisions
+
+- **Bottom-up, first failure wins.** If Local IP is missing, DNS/HTTPS cannot work, so they are skipped instead of producing noise. When Internet by IP fails, DNS and HTTPS are skipped while `--tcp` checks still run so LAN devices can still be verified offline.
+- **Internet is tested by IP, not by name.** Separates *"no internet"* from *"DNS broken"*, which are constantly confused in tickets.
+- **Certificate issues are separated from network outages.** If TLS verification fails, `netdoctor` retries once without verification (diagnostic only, nothing is read) and cross-checks with system `curl` to pinpoint whether the issue is Python's CA store or system-wide.
+- **Credentials in proxy variables are redacted.** `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` values like `http://user:pass@proxy:8080` are always masked to `http://***@proxy:8080` in terminal, Markdown, and JSON outputs.
+- **Pure diagnosis function.** `diagnose(results)` is deterministic and has zero network side effects, making it fast and straightforward to unit-test.
+
+---
 
 ## Tests
 
@@ -100,22 +137,8 @@ Diagnosis: Certificate verification fails here and in system curl too, so it is 
 python3 -m unittest discover -s tests -v
 ```
 
-## Platform status
+A cross-platform GitHub Actions CI template (Ubuntu, macOS, Windows × Python 3.11–3.13) is included at [`docs/ci.yml`](docs/ci.yml).
 
-| Platform | Status |
-|----------|--------|
-| Linux | developed and tested |
-| macOS | developed and tested on Apple Silicon (Python 3.13) |
-| Windows | code path implemented (`route print`, `ping -n`), needs verification on hardware |
+## License
 
-## Limitations
-
-- IPv4 only
-- Does not inspect Wi-Fi signal quality or DHCP server details
-- Gives next steps, it does not change any settings
-
-## Ideas for next versions
-
-- IPv6 checks
-- DHCP lease details and detection of duplicate IP addresses
-- Export a short report as Markdown for tickets
+[MIT](LICENSE)

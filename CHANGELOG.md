@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to **netdoctor** are documented here.
+
+## [1.0.0] — 2026-12-26
+- **Per-layer latency measurements:** RTT in milliseconds for gateway ping, IP reachability, DNS resolution, HTTPS requests, IPv6, and TCP probes.
+- **TLS certificate expiry & issuer check:** Warns when certificates are expired or expiring within 14 days while preserving system `curl` cross-checking.
+- **Captive portal detection:** Probes plain HTTP connectivity check without following redirects when HTTPS fails or warns.
+- **Proxy & SSL environment inspection:** Reports active `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `REQUESTS_CA_BUNDLE` variables with embedded credentials redacted (`***@host`).
+- **Optional IPv6 dual-stack check (`--ipv6`):** Reports local IPv6 route, IPv6 TCP reachability, and `AAAA` lookup without falsely failing healthy IPv4 networks.
+- **Concurrent multi-target TCP checks (`--targets FILE`):** Runs multiple `host:port` checks in parallel via `ThreadPoolExecutor` while preserving output order; validates IPv6 bracketed notation `[::1]:443` and port range `1..65535`.
+- **Smart short-circuit:** Skips DNS/HTTPS when Internet by IP fails, while still running `--tcp` checks so LAN printers/POS terminals can be diagnosed offline; `--all` overrides skipping.
+- **New output modes:** Ticket-ready `--markdown` report, `--jsonl --site SITE_ID` for direct ingestion into [`ticket-lens`](https://github.com/MertLyzon/ticket-lens), and enriched `--json` metadata (`version`, `timestamp`, `hostname`, `platform`, `proxy_env`).
+- **Watch mode (`--watch SECONDS [--count N]`):** Continuous polling with state-change alerts and min/avg/max latency summaries.
+- **Packaging & cleanup:** Added `pyproject.toml`, MIT `LICENSE`, `docs/ci.yml` cross-platform CI template, and removed outdated duplicate root `test_diagnose.py`.
+
+## [0.1.0] — 2026-12-05
+- Initial single-file layered network troubleshooting CLI (Local IP, Gateway, Internet by IP, DNS, HTTPS, optional `--tcp`).
+- Pure `diagnose()` function, macOS/Linux/Windows commands, certificate cross-check via system `curl`, JSON output, and terminal-width wrapping.

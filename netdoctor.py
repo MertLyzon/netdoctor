@@ -6,14 +6,18 @@ Checks the network from the bottom up and reports the FIRST broken layer:
   2. Gateway    can we reach the router?
   3. Internet   can we reach the internet by IP, with no DNS involved?
   4. DNS        can we turn names into addresses?
-  5. HTTPS      does a real web request work? (proxy, VPN, firewall, portal)
-  6. TCP        optional: your own host:port checks (--tcp host:port)
+  5. HTTPS      does a real web request work? (proxy, VPN, TLS expiry, portal)
+  6. IPv6       optional dual-stack check (--ipv6)
+  7. TCP        optional host:port checks (--tcp / --targets FILE)
 
 Standard library only. Works on macOS, Linux and Windows.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import json
 import os
 import platform
@@ -25,15 +29,31 @@ import subprocess
 import sys
 import textwrap
 import threading
-import urllib.error
-import urllib.request
-from urllib.parse import urlparse
-from dataclasses import asdict, dataclass, field
+import time
 from typing import Optional
+import urllib.error
+from urllib.parse import urlparse, urlsplit, urlunsplit
+import urllib.request
+
+__version__ = "1.0.0"
 
 OK, FAIL, WARN, SKIP = "ok", "fail", "warn", "skip"
-USER_AGENT = "netdoctor/0.1 (+https://github.com/MertLyzon/netdoctor)"
-DEFAULT_URL = "https://www.gstatic.com/generate_204"  # the standard connectivity-check endpoint
+USER_AGENT = "netdoctor/1.0 (+https://github.com/MertLyzon/netdoctor)"
+DEFAULT_URL = "https://www.gstatic.com/generate_204"
+CAPTIVE_URL = "http://connectivitycheck.gstatic.com/generate_204"
+DEFAULT_TIMEOUT = 3.0
+TLS_WARN_DAYS = 14
+IPV6_PROBE_HOST = "2606:4700:4700::1111"
+
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+)
 
 
 @dataclass
@@ -42,6 +62,8 @@ class CheckResult:
     label: str
     status: str
     detail: str = ""
+    latency_ms: Optional[int] = None
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -61,21 +83,106 @@ def is_apipa(ip: str) -> bool:
     return ip.startswith("169.254.")
 
 
-def tcp_ok(host: str, port: int, timeout: float = 3.0) -> bool:
+def _elapsed_ms(start: float) -> int:
+    return max(0, int(round((time.perf_counter() - start) * 1000)))
+
+
+def _redact_url_credentials(value: str) -> str:
+    """Mask embedded credentials in proxy URLs (user:pass@host -> ***@host)."""
+    if "@" not in value:
+        return value
+    try:
+        parts = urlsplit(value)
+        if parts.username or parts.password:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port is not None else ""
+            netloc = f"***@{host}{port}"
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        pass
+    return re.sub(r"//[^/@\s]+@", "//***@", value)
+
+
+def detect_proxy_env(env: Optional[dict] = None) -> dict[str, str]:
+    """Return active proxy/TLS env vars with credentials redacted."""
+    source = os.environ if env is None else env
+    found: dict[str, str] = {}
+    for key in PROXY_ENV_KEYS:
+        val = source.get(key)
+        if not val:
+            val = source.get(key.lower())
+        if val:
+            found[key] = _redact_url_credentials(val) if "PROXY" in key and key != "NO_PROXY" else val
+    return found
+
+
+def parse_tcp_spec(spec: str) -> tuple[Optional[str], Optional[int], str]:
+    """Parse 'host:port' or '[ipv6]:port' and validate port is in 1..65535."""
+    spec = spec.strip()
+    if not spec:
+        return None, None, "use the format host:port"
+    if spec.startswith("["):
+        end = spec.find("]")
+        if end == -1 or end + 1 >= len(spec) or spec[end + 1] != ":":
+            return None, None, "use the format [ipv6]:port"
+        host = spec[1:end].strip()
+        port_str = spec[end + 2 :].strip()
+    else:
+        host, sep, port_str = spec.rpartition(":")
+        if not sep:
+            return None, None, "use the format host:port"
+        host = host.strip()
+        port_str = port_str.strip()
+    if not host or not port_str.isdigit():
+        return None, None, "use the format host:port"
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        return None, None, f"port must be between 1 and 65535 (got {port})"
+    return host, port, ""
+
+
+def load_targets_file(path: str) -> list[str]:
+    """Read host:port targets from a text file, ignoring blanks and # comments."""
+    specs: list[str] = []
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            cleaned = line.split("#", 1)[0].strip()
+            if cleaned:
+                specs.append(cleaned)
+    return specs
+
+
+def tcp_probe(host: str, port: int, timeout: float = DEFAULT_TIMEOUT) -> tuple[bool, int, str]:
+    """Attempt a TCP connection and return (ok, latency_ms, error_text)."""
+    start = time.perf_counter()
     try:
         with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+            return True, _elapsed_ms(start), ""
+    except OSError as exc:
+        return False, _elapsed_ms(start), str(exc)
 
 
-def resolve(name: str, timeout: float = 4.0):
+def tcp_ok(host: str, port: int, timeout: float = DEFAULT_TIMEOUT) -> bool:
+    ok, _, _ = tcp_probe(host, port, timeout=timeout)
+    return ok
+
+
+def resolve(name: str, timeout: float = 4.0) -> tuple[Optional[str], str]:
     """Resolve a name with a hard timeout (getaddrinfo has none of its own)."""
     out: dict = {}
 
     def work():
         try:
-            out["ip"] = socket.getaddrinfo(name, 443, socket.AF_INET)[0][4][0]
+            infos = socket.getaddrinfo(name, 443, socket.AF_INET)
+            seen: list[str] = []
+            for info in infos:
+                addr = info[4][0]
+                if addr not in seen:
+                    seen.append(addr)
+            out["ips"] = seen
+            out["ip"] = seen[0]
         except OSError as exc:
             out["err"] = str(exc)
 
@@ -104,18 +211,96 @@ def default_gateway() -> Optional[str]:
     return m.group(1) if m else None
 
 
-def ping(host: str) -> bool:
-    system = platform.system()
-    if system == "Windows":
-        cmd = ["ping", "-n", "1", "-w", "2000", host]
-    elif system == "Darwin":
-        cmd = ["ping", "-c", "1", "-W", "2000", host]  # macOS: milliseconds
-    else:
-        cmd = ["ping", "-c", "1", "-W", "2", host]  # Linux: seconds
+def _parse_ping_rtt_ms(output: str) -> Optional[int]:
+    if re.search(r"time\s*<\s*1\s*ms", output, re.I):
+        return 1
+    m = re.search(r"time[=<]\s*([\d.]+)\s*ms", output, re.I)
+    if not m:
+        return None
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=6).returncode == 0
+        return max(0, int(round(float(m.group(1)))))
+    except ValueError:
+        return None
+
+
+def ping_rtt(host: str, timeout: float = 2.0) -> tuple[bool, Optional[int]]:
+    """Ping a host once and return (reachable, rtt_ms)."""
+    system = platform.system()
+    wait_ms = max(500, int(timeout * 1000))
+    wait_s = max(1, int(round(timeout)))
+    if system == "Windows":
+        cmd = ["ping", "-n", "1", "-w", str(wait_ms), host]
+    elif system == "Darwin":
+        cmd = ["ping", "-c", "1", "-W", str(wait_ms), host]  # macOS: milliseconds
+    else:
+        cmd = ["ping", "-c", "1", "-W", str(wait_s), host]  # Linux: seconds
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(4, timeout + 3))
+        if proc.returncode != 0:
+            return False, None
+        return True, _parse_ping_rtt_ms(proc.stdout or "")
     except (OSError, subprocess.SubprocessError):
-        return False
+        return False, None
+
+
+def ping(host: str) -> bool:
+    ok, _ = ping_rtt(host)
+    return ok
+
+
+def _format_dn(dn_tuples) -> str:
+    flat: dict[str, str] = {}
+    for rdn in dn_tuples or ():
+        for key, value in rdn:
+            flat[key] = value
+    return flat.get("organizationName") or flat.get("commonName") or ""
+
+
+def inspect_tls_cert(host: str, port: int = 443, timeout: float = 4.0) -> dict:
+    """Best-effort TLS certificate expiry and issuer inspection."""
+    ctx = ssl.create_default_context()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+            cert = ssock.getpeercert()
+    not_after = cert.get("notAfter")
+    days_left: Optional[int] = None
+    if not_after:
+        expires_ts = ssl.cert_time_to_seconds(not_after)
+        days_left = int((expires_ts - time.time()) // 86400)
+    return {
+        "days_left": days_left,
+        "not_after": not_after or "",
+        "issuer": _format_dn(cert.get("issuer")),
+        "subject": _format_dn(cert.get("subject")),
+    }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def detect_captive_portal(timeout: float = DEFAULT_TIMEOUT) -> Optional[str]:
+    """Probe plain HTTP connectivity check without following redirects."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(CAPTIVE_URL, method="GET", headers={"User-Agent": USER_AGENT})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = resp.status
+            if status == 204:
+                return None
+            if status == 200:
+                body = resp.read(256)
+                if body:
+                    return "HTTP 200 login page intercepted connectivity check"
+            return None
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            location = exc.headers.get("Location", "") if exc.headers else ""
+            return location or "redirect detected"
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------- checks
@@ -132,31 +317,35 @@ def check_local_ip() -> CheckResult:
     return CheckResult("local_ip", label, OK, ip)
 
 
-def check_gateway() -> CheckResult:
+def check_gateway(timeout: float = 2.0) -> CheckResult:
     label = "Gateway (router)"
     gw = default_gateway()
     if not gw:
         return CheckResult("gateway", label, FAIL, "no default gateway configured")
-    if ping(gw):
-        return CheckResult("gateway", label, OK, f"{gw} answers ping")
-    return CheckResult("gateway", label, WARN, f"{gw} does not answer ping (some routers block ICMP)")
+    ok, rtt = ping_rtt(gw, timeout=timeout)
+    if ok:
+        return CheckResult("gateway", label, OK, f"{gw} answers ping", latency_ms=rtt, meta={"gateway": gw})
+    return CheckResult("gateway", label, WARN, f"{gw} does not answer ping (some routers block ICMP)", meta={"gateway": gw})
 
 
-def check_internet() -> CheckResult:
+def check_internet(timeout: float = DEFAULT_TIMEOUT) -> CheckResult:
     label = "Internet by IP (no DNS)"
     for host, port in (("1.1.1.1", 443), ("8.8.8.8", 53)):
-        if tcp_ok(host, port):
-            return CheckResult("internet", label, OK, f"reached {host}:{port}")
+        ok, ms, _ = tcp_probe(host, port, timeout=timeout)
+        if ok:
+            return CheckResult("internet", label, OK, f"reached {host}:{port}", latency_ms=ms, meta={"target": f"{host}:{port}"})
     return CheckResult("internet", label, FAIL, "cannot reach 1.1.1.1:443 or 8.8.8.8:53")
 
 
-def check_dns(name: Optional[str] = None) -> CheckResult:
+def check_dns(name: Optional[str] = None, timeout: float = 4.0) -> CheckResult:
     label = "DNS resolution"
     name = name or urlparse(DEFAULT_URL).hostname
-    ip, err = resolve(name)
+    start = time.perf_counter()
+    ip, err = resolve(name, timeout=timeout)
+    ms = _elapsed_ms(start)
     if ip:
-        return CheckResult("dns", label, OK, f"{name} -> {ip}")
-    return CheckResult("dns", label, FAIL, f"cannot resolve {name} ({err})")
+        return CheckResult("dns", label, OK, f"{name} -> {ip}", latency_ms=ms, meta={"hostname": name, "ip": ip})
+    return CheckResult("dns", label, FAIL, f"cannot resolve {name} ({err})", latency_ms=ms, meta={"hostname": name})
 
 
 def curl_ok(url: str) -> Optional[bool]:
@@ -170,23 +359,57 @@ def curl_ok(url: str) -> Optional[bool]:
         return None
 
 
-def check_https(url: str = DEFAULT_URL) -> CheckResult:
+def check_https(url: str = DEFAULT_URL, timeout: float = 5.0) -> CheckResult:
     label = "HTTPS request"
-    host = urlparse(url).hostname
+    parsed = urlparse(url)
+    host = parsed.hostname or url
+    port = parsed.port or 443
 
     def head(context):
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=5, context=context) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as r:
             return r.status
 
+    start = time.perf_counter()
     try:
         status = head(ssl.create_default_context())
-        if status < 500:
-            return CheckResult("https", label, OK, f"{host} answered HTTP {status}")
-        return CheckResult("https", label, FAIL, f"{host} answered HTTP {status}")
+        ms = _elapsed_ms(start)
+        if status >= 500:
+            return CheckResult("https", label, FAIL, f"{host} answered HTTP {status}", latency_ms=ms)
+
+        cert_meta: dict = {}
+        try:
+            cert_meta = inspect_tls_cert(host, port, timeout=min(4.0, timeout))
+        except (OSError, ssl.SSLError, ValueError):
+            cert_meta = {}
+
+        days_left = cert_meta.get("days_left")
+        issuer = cert_meta.get("issuer", "")
+        meta = {"http_status": status}
+        if days_left is not None:
+            meta["days_left"] = days_left
+        if issuer:
+            meta["issuer"] = issuer
+
+        if days_left is not None and days_left < TLS_WARN_DAYS:
+            when = f"expired {-days_left} day(s) ago" if days_left < 0 else f"expires in {days_left} day(s)"
+            return CheckResult(
+                "https",
+                label,
+                WARN,
+                f"{host} answered HTTP {status}, but TLS certificate {when}",
+                latency_ms=ms,
+                meta=meta,
+            )
+
+        suffix = f" (cert ok, {days_left}d left)" if days_left is not None else ""
+        return CheckResult("https", label, OK, f"{host} answered HTTP {status}{suffix}", latency_ms=ms, meta=meta)
     except urllib.error.HTTPError as exc:  # the server answered, so the path works
-        return CheckResult("https", label, OK, f"{host} answered HTTP {exc.code}, so the connection works")
+        ms = _elapsed_ms(start)
+        return CheckResult("https", label, OK, f"{host} answered HTTP {exc.code}, so the connection works",
+                           latency_ms=ms, meta={"http_status": exc.code})
     except urllib.error.URLError as exc:
+        ms = _elapsed_ms(start)
         if isinstance(exc.reason, ssl.SSLCertVerificationError):
             why = getattr(exc.reason, "verify_message", None) or str(exc.reason)
             try:  # diagnostic only: can we connect at all if we skip verification? Nothing is read.
@@ -194,39 +417,113 @@ def check_https(url: str = DEFAULT_URL) -> CheckResult:
             except urllib.error.HTTPError:
                 pass
             except (urllib.error.URLError, OSError):
-                return CheckResult("https", label, FAIL, f"TLS handshake failed ({why})")
+                return CheckResult("https", label, FAIL, f"TLS handshake failed ({why})", latency_ms=ms)
             cross = curl_ok(url)
             extra = {True: "; system curl succeeds, so this Python's certificate store is the likely cause",
                      False: "; system curl fails too", None: ""}[cross]
-            return CheckResult("https", label, WARN, f"connected, but certificate verification failed ({why}){extra}")
-        return CheckResult("https", label, FAIL, str(exc.reason))
+            return CheckResult("https", label, WARN, f"connected, but certificate verification failed ({why}){extra}", latency_ms=ms)
+        return CheckResult("https", label, FAIL, str(exc.reason), latency_ms=ms)
     except (OSError, ValueError) as exc:
-        return CheckResult("https", label, FAIL, str(exc))
+        return CheckResult("https", label, FAIL, str(exc), latency_ms=_elapsed_ms(start))
 
 
-def check_tcp(spec: str) -> CheckResult:
-    host, _, port = spec.rpartition(":")
+def check_ipv6(hostname: str, timeout: float = DEFAULT_TIMEOUT) -> CheckResult:
+    """Optional dual-stack IPv6 check (always WARN on unavailability, never hard-fails IPv4)."""
+    label = "IPv6 dual-stack"
+    local_v6 = ""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.connect((IPV6_PROBE_HOST, 443))
+            local_v6 = s.getsockname()[0]
+    except OSError:
+        return CheckResult("ipv6", label, WARN, "no local IPv6 route configured")
+
+    ok, ms, err = tcp_probe(IPV6_PROBE_HOST, 443, timeout=timeout)
+    if not ok:
+        return CheckResult("ipv6", label, WARN, f"local IPv6 {local_v6}, but cannot reach [{IPV6_PROBE_HOST}]:443 ({err})",
+                           latency_ms=ms, meta={"local_ipv6": local_v6})
+
+    aaaa_ip = ""
+    try:
+        infos = socket.getaddrinfo(hostname, 443, socket.AF_INET6)
+        if infos:
+            aaaa_ip = infos[0][4][0]
+    except OSError:
+        pass
+    extra = f", {hostname} -> {aaaa_ip}" if aaaa_ip else ""
+    return CheckResult("ipv6", label, OK, f"reached [{IPV6_PROBE_HOST}]:443 from {local_v6}{extra}",
+                       latency_ms=ms, meta={"local_ipv6": local_v6, "aaaa": aaaa_ip})
+
+
+def check_tcp(spec: str, timeout: float = DEFAULT_TIMEOUT) -> CheckResult:
+    host, port, err = parse_tcp_spec(spec)
     label = f"TCP {spec}"
-    if not host or not port.isdigit():
-        return CheckResult(f"tcp:{spec}", label, FAIL, "use the format host:port")
-    if tcp_ok(host, int(port)):
-        return CheckResult(f"tcp:{spec}", label, OK, "port is reachable")
-    return CheckResult(f"tcp:{spec}", label, FAIL, "port is not reachable (closed, blocked or host down)")
+    if err or host is None or port is None:
+        return CheckResult(f"tcp:{spec}", label, FAIL, err or "use the format host:port")
+    ok, ms, _ = tcp_probe(host, port, timeout=timeout)
+    if ok:
+        return CheckResult(f"tcp:{spec}", label, OK, "port is reachable", latency_ms=ms, meta={"host": host, "port": port})
+    return CheckResult(f"tcp:{spec}", label, FAIL, "port is not reachable (closed, blocked or host down)",
+                       latency_ms=ms, meta={"host": host, "port": port})
 
 
-def run_checks(tcp_specs: list, url: str = DEFAULT_URL) -> list:
+def _run_tcp_checks(tcp_specs: list, timeout: float) -> list[CheckResult]:
+    if not tcp_specs:
+        return []
+    if len(tcp_specs) == 1:
+        if timeout == DEFAULT_TIMEOUT:
+            return [check_tcp(tcp_specs[0])]
+        return [check_tcp(tcp_specs[0], timeout=timeout)]
+    workers = min(16, len(tcp_specs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        if timeout == DEFAULT_TIMEOUT:
+            return list(pool.map(check_tcp, tcp_specs))
+        return list(pool.map(lambda s: check_tcp(s, timeout=timeout), tcp_specs))
+
+
+def run_checks(
+    tcp_specs: list,
+    url: str = DEFAULT_URL,
+    timeout: float = DEFAULT_TIMEOUT,
+    check_v6: bool = False,
+    run_all: bool = False,
+) -> list:
     results = [check_local_ip()]
-    if results[0].status == FAIL:  # nothing above layer 3 can work
+    if results[0].status == FAIL and not run_all:  # nothing above layer 3 can work
         rest = [("gateway", "Gateway (router)"), ("internet", "Internet by IP (no DNS)"),
                 ("dns", "DNS resolution"), ("https", "HTTPS request")]
+        if check_v6:
+            rest.append(("ipv6", "IPv6 dual-stack"))
         rest += [(f"tcp:{s}", f"TCP {s}") for s in tcp_specs]
         return results + [CheckResult(k, label, SKIP, "skipped, fix the layer above first") for k, label in rest]
-    results += [check_gateway(), check_internet(), check_dns(urlparse(url).hostname), check_https(url)]
-    gw, net = results[1], results[2]
+
+    gw = check_gateway() if timeout == DEFAULT_TIMEOUT else check_gateway(timeout=min(timeout, 5.0))
+    net = check_internet() if timeout == DEFAULT_TIMEOUT else check_internet(timeout=timeout)
     if gw.status == FAIL and net.status == OK:  # internet works, so only the gateway lookup failed
         gw.status = WARN
         gw.detail += " (internet works, so this is probably a detection problem)"
-    results += [check_tcp(s) for s in tcp_specs]
+    results.extend([gw, net])
+
+    host = urlparse(url).hostname or url
+    if net.status == FAIL and not run_all:
+        results.append(CheckResult("dns", "DNS resolution", SKIP, "skipped, fix the layer above first"))
+        results.append(CheckResult("https", "HTTPS request", SKIP, "skipped, fix the layer above first"))
+        if check_v6:
+            results.append(CheckResult("ipv6", "IPv6 dual-stack", SKIP, "skipped, fix the layer above first"))
+    else:
+        dns_res = check_dns(host) if timeout == DEFAULT_TIMEOUT else check_dns(host, timeout=max(timeout, 1.0))
+        https_res = check_https(url) if timeout == DEFAULT_TIMEOUT else check_https(url, timeout=max(timeout, 1.0))
+        if https_res.status in (FAIL, WARN):
+            portal = detect_captive_portal(timeout=min(timeout, DEFAULT_TIMEOUT))
+            if portal:
+                https_res.meta["captive_portal"] = portal
+                https_res.detail += f"; captive portal detected ({portal})"
+        results.extend([dns_res, https_res])
+        if check_v6:
+            results.append(check_ipv6(host, timeout=timeout))
+
+    # Always run --tcp checks even if WAN is down so LAN printers/POS can still be verified
+    results.extend(_run_tcp_checks(tcp_specs, timeout=timeout))
     return results
 
 
@@ -279,6 +576,16 @@ def diagnose(results: list, system: Optional[str] = None) -> Diagnosis:
             f"Flush the DNS cache: {flush_dns_hint(system)}",
             "Try a public DNS (1.1.1.1 or 8.8.8.8) to see if the configured DNS server is the problem.",
             "On a company network, check the DNS servers handed out by DHCP and VPN split-DNS."])
+    if https and (https.meta.get("captive_portal") or (https.status in (FAIL, WARN) and "captive portal" in https.detail.lower())):
+        portal = https.meta.get("captive_portal") or "login redirect"
+        return Diagnosis("captive_portal", f"A captive portal is intercepting internet traffic ({portal}).", [
+            "Open a plain http:// page (e.g. http://neverssl.com) in a browser to complete the Wi-Fi login.",
+            "If this is a headless or kiosk device, ask the network admin to allowlist its MAC address.",
+            "Re-run netdoctor after signing in."])
+    if https and https.status == WARN and "TLS certificate" in https.detail and ("expires in" in https.detail or "expired" in https.detail):
+        return Diagnosis("https_cert", f"The network works, but the HTTPS certificate is expired or expiring soon.", [
+            "Notify the site or service owner to renew the TLS certificate immediately.",
+            "Check the local system clock if the certificate appears valid on other devices."])
     if https and https.status == WARN and "system curl succeeds" in https.detail:
         return Diagnosis("https_cert", "The network is fine. Only this Python install cannot verify certificates (system curl can).", [
             "python.org on macOS: run 'Install Certificates.command' in /Applications/Python 3.x/.",
@@ -315,6 +622,22 @@ def diagnose(results: list, system: Optional[str] = None) -> Diagnosis:
 SYMBOL = {OK: "OK  ", FAIL: "FAIL", WARN: "WARN", SKIP: "SKIP"}
 COLOR = {OK: "32", FAIL: "31", WARN: "33", SKIP: "90"}
 
+LAYER_MAP = {
+    "none": "None",
+    "local_ip": "Local IP",
+    "gateway": "Gateway",
+    "internet": "Internet",
+    "dns": "DNS",
+    "https": "HTTPS",
+    "https_cert": "HTTPS",
+    "captive_portal": "Captive Portal",
+    "ipv6": "IPv6",
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
 
 def paint(text: str, code: str, on: bool) -> str:
     return f"\033[{code}m{text}\033[0m" if on else text
@@ -324,13 +647,35 @@ def term_width() -> int:
     return min(shutil.get_terminal_size((100, 24)).columns, 100)
 
 
-def print_report(results: list, diag: Diagnosis, color: bool) -> None:
+def _format_env_line(proxy_env: Optional[dict]) -> str:
+    if not proxy_env:
+        return ""
+    return "Environment: " + ", ".join(f"{k}={v}" for k, v in proxy_env.items())
+
+
+def print_report(results: list, diag: Diagnosis, color: bool, proxy_env: Optional[dict] = None) -> None:
     width = term_width()
-    indent = 36  # width of "  [STAT] " plus the label column
+    has_latency = any(r.latency_ms is not None for r in results)
+    if has_latency:
+        label_w = 24
+        indent = 41  # "  [STAT] " (9) + label (24) + " " (1) + " 123ms " (7)
+    else:
+        label_w = 26
+        indent = 36  # "  [STAT] " (9) + label (26) + " " (1)
+
     print("netdoctor: checking the network from the bottom up\n")
+    env_line = _format_env_line(proxy_env)
+    if env_line:
+        print(textwrap.fill(env_line, width=width, break_long_words=False))
+        print()
+
     for r in results:
         lines = textwrap.wrap(r.detail, width=max(20, width - indent), break_long_words=False) or [""]
-        print(f"  [{paint(SYMBOL[r.status], COLOR[r.status], color)}] {r.label:<26} {lines[0]}")
+        if has_latency:
+            lat = f"{r.latency_ms:>4}ms " if r.latency_ms is not None else "       "
+            print(f"  [{paint(SYMBOL[r.status], COLOR[r.status], color)}] {r.label:<{label_w}} {lat}{lines[0]}")
+        else:
+            print(f"  [{paint(SYMBOL[r.status], COLOR[r.status], color)}] {r.label:<{label_w}} {lines[0]}")
         for extra in lines[1:]:
             print(" " * indent + extra)
     print()
@@ -341,25 +686,221 @@ def print_report(results: list, diag: Diagnosis, color: bool) -> None:
                             break_long_words=False, break_on_hyphens=False))
 
 
+def format_markdown(results: list, diag: Diagnosis, proxy_env: Optional[dict] = None) -> str:
+    """Format a ticket-ready Markdown diagnostic report."""
+    host = socket.gethostname()
+    os_info = f"{platform.system()} {platform.release()}"
+    lines = [
+        "## netdoctor Diagnostic Report",
+        "",
+        f"- **Host:** `{host}`",
+        f"- **OS:** {os_info}",
+        f"- **Timestamp (UTC):** `{_now_iso()}`",
+        f"- **Version:** `netdoctor {__version__}`",
+    ]
+    if proxy_env:
+        env_summary = ", ".join(f"`{k}={v}`" for k, v in proxy_env.items())
+        lines.append(f"- **Environment:** {env_summary}")
+    lines.extend([
+        "",
+        "| Status | Layer | Latency | Detail |",
+        "|---|---|---|---|",
+    ])
+    for r in results:
+        lat = f"{r.latency_ms} ms" if r.latency_ms is not None else "—"
+        detail = r.detail.replace("|", "\\|")
+        lines.append(f"| **{SYMBOL[r.status].strip()}** | {r.label} | {lat} | {detail} |")
+    head = "Diagnosis" if diag.layer != "none" else "Result"
+    lines.extend(["", f"**{head}:** {diag.summary}", ""])
+    if diag.steps:
+        lines.append("**Next steps:**")
+        for i, step in enumerate(diag.steps, 1):
+            lines.append(f"{i}. {step}")
+    return "\n".join(lines) + "\n"
+
+
+def format_ticket_lens_jsonl(results: list, diag: Diagnosis, site_id: str = "LOCAL") -> str:
+    """Emit a single-line JSON record matching ticket-lens's net_checks schema."""
+    by = {r.key: r for r in results}
+    if diag.layer == "none":
+        status = "OK"
+        broken_layer = "None"
+    elif diag.layer == "https_cert":
+        status = "WARN"
+        broken_layer = "HTTPS"
+    elif diag.layer.startswith("tcp:"):
+        status = "FAIL"
+        broken_layer = "TCP"
+    else:
+        status = "FAIL"
+        broken_layer = LAYER_MAP.get(diag.layer, diag.layer)
+
+    latency_ms = 0
+    if diag.layer in by and by[diag.layer].latency_ms is not None:
+        latency_ms = int(by[diag.layer].latency_ms)
+    else:
+        latencies = [int(r.latency_ms) for r in results if r.latency_ms is not None]
+        if latencies:
+            latency_ms = max(latencies)
+
+    record = {
+        "timestamp": _now_iso(),
+        "site_id": site_id,
+        "host": socket.gethostname(),
+        "status": status,
+        "broken_layer": broken_layer,
+        "latency_ms": latency_ms,
+        "detail": diag.summary,
+    }
+    return json.dumps(record, ensure_ascii=False)
+
+
+def _representative_latency(results: list) -> Optional[int]:
+    for key in ("https", "dns", "internet", "gateway"):
+        for r in results:
+            if r.key == key and r.latency_ms is not None:
+                return int(r.latency_ms)
+    return None
+
+
+def watch_loop(
+    tcp_specs: list,
+    url: str,
+    interval: float,
+    count: int = 0,
+    timeout: float = DEFAULT_TIMEOUT,
+    check_v6: bool = False,
+    run_all: bool = False,
+    color: bool = False,
+) -> int:
+    """Run checks repeatedly, printing compact timestamped lines and summary stats."""
+    runs = 0
+    ok_runs = 0
+    fail_runs = 0
+    latencies: list[int] = []
+    last_layer: Optional[str] = None
+    last_exit = 0
+
+    try:
+        while count <= 0 or runs < count:
+            runs += 1
+            results = run_checks(tcp_specs, url, timeout=timeout, check_v6=check_v6, run_all=run_all)
+            diag = diagnose(results)
+            ts = datetime.now().strftime("%H:%M:%S")
+            lat = _representative_latency(results)
+            if lat is not None:
+                latencies.append(lat)
+            lat_str = f"{lat:>4}ms" if lat is not None else "   -- "
+            if diag.layer == "none":
+                ok_runs += 1
+                badge = paint("OK  ", COLOR[OK], color)
+                last_exit = 0
+            elif diag.layer == "https_cert":
+                ok_runs += 1
+                badge = paint("WARN", COLOR[WARN], color)
+                last_exit = 1
+            else:
+                fail_runs += 1
+                badge = paint("FAIL", COLOR[FAIL], color)
+                last_exit = 1
+
+            change = ""
+            if last_layer is not None and diag.layer != last_layer:
+                change = f"  [changed: {last_layer} -> {diag.layer}]"
+            last_layer = diag.layer
+            print(f"[{ts}] [{badge}] {lat_str}  layer={diag.layer:<14} {diag.summary}{change}", flush=True)
+
+            if count > 0 and runs >= count:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nStopped watch mode.")
+
+    if runs:
+        stats = f"Summary: {runs} run(s), {ok_runs} ok/warn, {fail_runs} fail"
+        if latencies:
+            avg_lat = round(sum(latencies) / len(latencies), 1)
+            stats += f" | latency min/avg/max: {min(latencies)}/{avg_lat}/{max(latencies)} ms"
+        print(stats)
+    return last_exit
+
+
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description="Layered network troubleshooting.")
+    p = argparse.ArgumentParser(description="Layered network troubleshooting (zero dependencies).")
     p.add_argument("--tcp", action="append", default=[], metavar="HOST:PORT",
                    help="also check that a TCP port is reachable (repeatable)")
+    p.add_argument("--targets", metavar="FILE",
+                   help="file containing host:port targets (one per line, # comments allowed)")
     p.add_argument("--url", default=DEFAULT_URL, metavar="HTTPS_URL",
                    help="HTTPS address used for the DNS and HTTPS checks (default: %(default)s)")
-    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                   help="network probe timeout in seconds, 0.5..30 (default: %(default)s)")
+    p.add_argument("--ipv6", action="store_true", help="include optional IPv6 dual-stack check")
+    p.add_argument("--all", action="store_true", dest="run_all",
+                   help="run all checks without skipping higher layers on failure")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    p.add_argument("--jsonl", action="store_true",
+                   help="single-line JSONL output compatible with ticket-lens")
+    p.add_argument("--site", default="LOCAL", metavar="SITE_ID",
+                   help="site identifier used with --jsonl (default: %(default)s)")
+    p.add_argument("--markdown", action="store_true", help="ticket-ready Markdown output")
+    p.add_argument("--watch", type=float, metavar="SECONDS",
+                   help="repeat checks every N seconds (minimum 1.0)")
+    p.add_argument("--count", type=int, default=0, metavar="N",
+                   help="stop --watch after N runs (default: run until Ctrl+C)")
     p.add_argument("--no-color", action="store_true", help="disable colors")
+    p.add_argument("--version", action="version", version=f"netdoctor {__version__}")
     args = p.parse_args(argv)
 
     if not args.url.startswith("https://"):
         p.error("--url must start with https://")
-    results = run_checks(args.tcp, args.url)
+    if args.timeout < 0.5 or args.timeout > 30.0:
+        p.error("--timeout must be between 0.5 and 30.0 seconds")
+    if args.watch is not None and args.watch < 1.0:
+        p.error("--watch interval must be at least 1.0 second")
+
+    tcp_specs = list(args.tcp)
+    if args.targets:
+        try:
+            tcp_specs.extend(load_targets_file(args.targets))
+        except OSError as exc:
+            p.error(f"cannot read --targets file: {exc}")
+
+    color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+
+    if args.watch is not None:
+        return watch_loop(
+            tcp_specs,
+            args.url,
+            interval=args.watch,
+            count=args.count,
+            timeout=args.timeout,
+            check_v6=args.ipv6,
+            run_all=args.run_all,
+            color=color,
+        )
+
+    proxy_env = detect_proxy_env()
+    results = run_checks(tcp_specs, args.url, timeout=args.timeout, check_v6=args.ipv6, run_all=args.run_all)
     diag = diagnose(results)
-    if args.json:
-        print(json.dumps({"results": [asdict(r) for r in results], "diagnosis": asdict(diag)}, indent=2))
+
+    if args.jsonl:
+        print(format_ticket_lens_jsonl(results, diag, site_id=args.site))
+    elif args.json:
+        payload = {
+            "version": __version__,
+            "timestamp": _now_iso(),
+            "hostname": socket.gethostname(),
+            "platform": f"{platform.system()} {platform.release()}",
+            "proxy_env": proxy_env,
+            "results": [asdict(r) for r in results],
+            "diagnosis": asdict(diag),
+        }
+        print(json.dumps(payload, indent=2))
+    elif args.markdown:
+        print(format_markdown(results, diag, proxy_env=proxy_env), end="")
     else:
-        color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
-        print_report(results, diag, color)
+        print_report(results, diag, color, proxy_env=proxy_env)
     return 0 if diag.layer == "none" else 1
 
 
