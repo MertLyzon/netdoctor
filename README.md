@@ -12,7 +12,7 @@ Local IP (DHCP) → Gateway → Internet by IP → DNS → HTTPS / TLS / Captive
 - **Cross-platform:** macOS, Linux, and Windows
 - **Built for real tickets:** plain-language diagnosis, next steps, latency per layer, `--markdown`, `--json`, and `--jsonl` output for [`ticket-lens`](https://github.com/MertLyzon/ticket-lens)
 
-![netdoctor overview card](netdoctor-card-v2.png)
+![netdoctor v1.1.0 banner](assets/netdoctor-banner.svg)
 
 ---
 
