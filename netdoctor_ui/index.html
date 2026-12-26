@@ -426,7 +426,7 @@
           <button class="preset-btn" type="button" data-preset="10.10.20.15:8443">POS :8443</button>
           <button class="preset-btn" type="button" data-preset="1.1.1.1:443">CF :443</button>
           <label for="siteInput" style="font-size:11px;color:var(--muted);margin-left:4px;">Site:</label>
-          <input id="siteInput" type="text" value="LOCAL" placeholder="STORE-01" style="width:86px;" title="Site ID for ticket-lens JSONL export" />
+          <input id="siteInput" type="text" value="LOCAL" placeholder="STORE-01" style="width:108px;" title="Site ID for ticket-lens JSONL export" />
         </div>
         <div class="tcp-tags" id="tcpTags" aria-label="Selected TCP targets"></div>
       </div>
@@ -464,17 +464,17 @@
           </div>
           <div id="diffBox" class="diff-list"></div>
         </div>
-      </div>
-    </section>
 
-    <!-- Layer 3: Live Latency Timeline -->
-    <section class="card" aria-label="Latency timeline">
-      <div class="card-head">
-        <h2 class="card-title">Live Latency Timeline</h2>
-        <div class="stats-row" id="timelineStats"><span>No runs yet</span></div>
-      </div>
-      <div id="timelineBox">
-        <div class="empty">Run diagnostics multiple times or enable <strong>Auto-Watch (5s)</strong> to spot latency spikes and intermittent dropouts.</div>
+        <!-- Layer 3: Live Latency Timeline -->
+        <div class="card" aria-label="Latency timeline">
+          <div class="card-head">
+            <h2 class="card-title">Live Latency Timeline</h2>
+            <div class="stats-row" id="timelineStats"><span>No runs yet</span></div>
+          </div>
+          <div id="timelineBox">
+            <div class="empty">Run diagnostics multiple times or enable <strong>Auto-Watch (5s)</strong> to spot latency spikes.</div>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -691,7 +691,7 @@
         <span>Avg: <strong>${avg}${lats.length ? ' ms' : ''}</strong></span>
         <span>Max: <strong>${max}${lats.length ? ' ms' : ''}</strong></span>`;
 
-      const W = 980, H = 126, padL = 36, padR = 16, padT = 18, padB = 24;
+      const W = 440, H = 132, padL = 38, padR = 28, padT = 16, padB = 24;
       const w = W - padL - padR, h = H - padT - padB;
       const yMax = Math.max(50, Math.ceil((Math.max(...lats, 50)) / 50) * 50);
       const pts = hist.map((item, idx) => {
