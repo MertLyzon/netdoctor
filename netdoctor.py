@@ -37,10 +37,10 @@ import urllib.error
 from urllib.parse import urlparse, urlsplit, urlunsplit
 import urllib.request
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 OK, FAIL, WARN, SKIP = "ok", "fail", "warn", "skip"
-USER_AGENT = "netdoctor/1.1 (+https://github.com/MertLyzon/netdoctor)"
+USER_AGENT = "netdoctor/1.2 (+https://github.com/MertLyzon/netdoctor)"
 DEFAULT_URL = "https://www.gstatic.com/generate_204"
 CAPTIVE_URL = "http://connectivitycheck.gstatic.com/generate_204"
 DEFAULT_TIMEOUT = 3.0
@@ -1157,9 +1157,27 @@ def main(argv=None) -> int:
                    help="repeat checks every N seconds (minimum 1.0)")
     p.add_argument("--count", type=int, default=0, metavar="N",
                    help="stop --watch after N runs (default: run until Ctrl+C)")
+    p.add_argument("--ui", action="store_true",
+                   help="launch the optional local web UI in your browser")
+    p.add_argument("--ui-port", type=int, default=8787, metavar="PORT",
+                   help="port for --ui, 1024..65535 (default: %(default)s)")
+    p.add_argument("--no-open", action="store_true",
+                   help="do not auto-open the browser when starting --ui")
     p.add_argument("--no-color", action="store_true", help="disable colors")
     p.add_argument("--version", action="version", version=f"netdoctor {__version__}")
     args = p.parse_args(argv)
+
+    if args.ui:
+        if args.ui_port < 1024 or args.ui_port > 65535:
+            p.error("--ui-port must be between 1024 and 65535")
+        try:
+            from netdoctor_ui.server import serve
+        except ImportError:
+            print("netdoctor: optional UI package (netdoctor_ui) is not installed.", file=sys.stderr)
+            print("Clone the full repository or install via 'pip install .' to use --ui.", file=sys.stderr)
+            return 2
+        serve(host="127.0.0.1", port=args.ui_port, open_browser=not args.no_open)
+        return 0
 
     if not args.url.startswith("https://"):
         p.error("--url must start with https://")

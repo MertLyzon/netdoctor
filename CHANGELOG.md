@@ -2,6 +2,16 @@
 
 All notable changes to **netdoctor** are documented here.
 
+## [1.2.0] — 2026-12-26
+- **Optional Local Web UI (`netdoctor --ui` / `netdoctor-ui`):** Built as a zero-dependency companion package (`netdoctor_ui/`) while keeping `netdoctor.py` 100% standalone for single-file CLI users.
+- **Human-centric 4-layer UX:**
+  - Orb-style **0–100 Health Score Ring** and plain-language summary.
+  - Tailscale-style connected **Layer Ladder** with progressive disclosure (click any layer to inspect TLS issuer, cert expiry, DNS resolvers, hops, and metadata).
+  - **Actionable Fix Card** with one-click copy buttons for embedded CLI commands.
+  - PingPlotter-style **Live Latency Timeline** with **Auto-Watch (5s)** and automatic **Diff vs Baseline** strip.
+  - **Export Proof Drawer** with tabs for Ticket Markdown, `ticket-lens` JSONL, and Raw JSON.
+- **Security & packaging:** Strictly bound to `127.0.0.1` with security headers (`nosniff`, `DENY`, `no-referrer`, `CSP`), strict payload validation, and lazy import fallback when `netdoctor.py` is run standalone.
+
 ## [1.1.0] — 2026-12-26
 - **DNS comparison & split-DNS detection (`--dns-compare`):** Pure-Python RFC-1035 UDP DNS A-record query against `1.1.1.1` and `8.8.8.8` (no `dig`/`nslookup` required) to isolate broken local DNS servers or split-horizon internal DNS.
 - **Jitter & packet loss burst probe (`--jitter [--burst N]`):** Measures min/avg/max RTT, consecutive jitter (ms), and packet loss (%) to catch unstable connections that pass a single check.

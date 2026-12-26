@@ -27,21 +27,32 @@ Local IP (DHCP) → Gateway → Internet by IP → DNS → HTTPS / TLS / Captive
 
 ---
 
-## Quickstart
+## Quickstart — Two Ways to Use It
 
-Run directly as a single file:
+**"One engine, two front doors"** — pro/server users stay lightweight with a single Python file, while everyday IT support users get a visual local web app (still **zero `pip install`**, zero external CDNs).
+
+### Option A: Single-File CLI (Pro / Servers / Scripts)
+
+Download just `netdoctor.py` and run it anywhere:
 
 ```bash
 python3 netdoctor.py
 ```
 
-Or install as a global CLI command with `pip` or `pipx`:
+### Option B: Optional Visual Web UI (All IT Users)
+
+Clone the repository or install locally, then launch the visual dashboard in your browser:
 
 ```bash
+python3 netdoctor.py --ui
+# or after installing with pip / pipx:
 pip install .
-# or: pipx install .
-netdoctor --version
+netdoctor-ui
 ```
+
+- Opens automatically at `http://127.0.0.1:8787` (use `--no-open` or `--ui-port` to customize).
+- Features an **Orb-style Health Score (0–100)**, interactive **Layer Ladder**, one-click command copy in **Recommended Fixes**, **Auto-Watch (5s)** with live latency timeline, **Baseline Diff**, and **Export Proof** drawer (Markdown / `ticket-lens` JSONL / Raw JSON).
+- If you copy only `netdoctor.py` without `netdoctor_ui/`, the CLI works identically and `--ui` prints a friendly reminder instead of crashing.
 
 ---
 
@@ -136,6 +147,9 @@ Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, making 
 | `--site SITE_ID` | Site tag used with `--jsonl` (default: `LOCAL`) |
 | `--markdown` | Ticket-ready Markdown report table + diagnosis |
 | `--no-color` | Disable ANSI colors |
+| `--ui` | Launch the optional local visual Web UI (`netdoctor_ui`) |
+| `--ui-port PORT` | Port for `--ui` on `127.0.0.1` (`1024..65535`, default `8787`) |
+| `--no-open` | Do not auto-open the browser when starting `--ui` |
 | `--version` | Show version and exit |
 
 ---
