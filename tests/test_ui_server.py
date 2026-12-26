@@ -63,6 +63,13 @@ class HealthScoreTests(unittest.TestCase):
         self.assertLessEqual(h["score"], 10)
         self.assertEqual(h["label"], "Action Needed")
 
+    def test_clock_drift_caps_score_at_60(self):
+        rs = sample_results(https=WARN)
+        rs.append(CheckResult("clock", "Clock drift (NTP)", WARN, "clock is 120.0s fast", meta={"offset_sec": 120.0}))
+        h = ui_server.compute_health_score(rs, diagnose(rs))
+        self.assertLessEqual(h["score"], 60)
+        self.assertEqual(h["tone"], "warn")
+
 
 class OptionalUiHookTests(unittest.TestCase):
     def test_ui_missing_prints_friendly_error_and_returns_2(self):
@@ -102,10 +109,21 @@ class OptionalUiHookTests(unittest.TestCase):
 
 class UiValidationAndHandlerTests(unittest.TestCase):
     def test_validate_run_payload(self):
-        opts, err = ui_server._validate_run_payload({"url": "https://example.com", "timeout": 4, "burst": 6, "tcp": ["10.0.0.1:443"]})
+        opts, err = ui_server._validate_run_payload({
+            "url": "https://example.com",
+            "timeout": 4,
+            "burst": 6,
+            "tcp": ["10.0.0.1:443"],
+            "clock": True,
+            "mtu": True,
+            "public_ip": True,
+        })
         self.assertEqual(err, "")
         self.assertEqual(opts["burst"], 6)
         self.assertEqual(opts["tcp"], ["10.0.0.1:443"])
+        self.assertTrue(opts["clock"])
+        self.assertTrue(opts["mtu"])
+        self.assertTrue(opts["public_ip"])
 
         self.assertIn("https://", ui_server._validate_run_payload({"url": "http://example.com"})[1])
         self.assertIn("timeout", ui_server._validate_run_payload({"timeout": 0.1})[1])

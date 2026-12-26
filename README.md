@@ -12,7 +12,7 @@ Local IP (DHCP) → Gateway → Internet by IP → DNS → HTTPS / TLS / Captive
 - **Cross-platform:** macOS, Linux, and Windows
 - **Built for real tickets:** plain-language diagnosis, next steps, latency per layer, `--markdown`, `--json`, and `--jsonl` output for [`ticket-lens`](https://github.com/MertLyzon/ticket-lens)
 
-![netdoctor v1.2.0 banner](assets/netdoctor-banner.svg)
+![netdoctor CLI output](assets/cli-demo.svg)
 
 ---
 
@@ -41,7 +41,7 @@ python3 netdoctor.py
 
 ### Option B: Optional Visual Web UI (All IT Users)
 
-Download **`netdoctor-ui-v1.2.0.zip`** from the [latest Release Assets](https://github.com/MertLyzon/netdoctor/releases/latest), unzip it, and run:
+Download **`netdoctor-ui-v1.3.0.zip`** from the [latest Release Assets](https://github.com/MertLyzon/netdoctor/releases/latest), unzip it, and run:
 - **Windows:** double-click `Start-UI.bat`
 - **macOS / Linux:** run `sh start-ui.sh`
 
@@ -53,6 +53,8 @@ python3 netdoctor.py --ui
 pip install .
 netdoctor-ui
 ```
+
+![netdoctor optional local web UI](assets/ui-preview.png)
 
 - Opens automatically at `http://127.0.0.1:8787` (use `--no-open` or `--ui-port` to customize).
 - Features an **Orb-style Health Score (0–100)**, interactive **Layer Ladder**, one-click command copy in **Recommended Fixes**, **Auto-Watch (5s)** with live latency timeline, **Baseline Diff**, and **Export Proof** drawer (Markdown / `ticket-lens` JSONL / Raw JSON).
@@ -140,6 +142,9 @@ Exit code is `0` when no layer is diagnosed as broken and `1` otherwise, making 
 | `--dns-compare` | Compare system DNS against public UDP resolvers (`1.1.1.1`, `8.8.8.8`) |
 | `--jitter` | Run a burst probe to measure min/avg/max RTT, jitter (ms), and loss (%) |
 | `--burst N` | Number of probes for `--jitter` (`2..20`, default `5`) |
+| `--clock` | Check system clock drift via NTP (`UDP/123`) with HTTPS `Date` fallback |
+| `--mtu` | Check Path MTU (`1500` / `1400` bytes) with Don't Fragment ping |
+| `--public-ip` | Opt-in lookup of public egress IP and edge colo (off by default) |
 | `--trace` | Include lightweight OS `traceroute` / `tracert` hop summary |
 | `--save FILE` | Save the full JSON snapshot to `FILE` as a known-good baseline |
 | `--diff FILE` | Compare the current run against a saved baseline JSON file |

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import ssl
+import struct
 import sys
 import tempfile
 import urllib.error
@@ -466,6 +467,94 @@ class V11FeatureTests(unittest.TestCase):
                 rc2 = netdoctor.main(["--diff", snap, "--no-color"])
             self.assertEqual(rc2, 0)
             self.assertIn("No significant changes detected.", buf.getvalue())
+
+
+class V13FeatureTests(unittest.TestCase):
+    def test_parse_ntp_timestamp_and_clock_drift(self):
+        # Build a 48-byte SNTP packet representing Unix time 1_700_000_000.5
+        ntp_sec = 1_700_000_000 + netdoctor.NTP_EPOCH_DELTA
+        pkt = b"\x00" * 40 + struct.pack("!II", ntp_sec, 0x80000000)
+        parsed = netdoctor._parse_ntp_timestamp(pkt)
+        self.assertAlmostEqual(parsed, 1_700_000_000.5, places=3)
+        self.assertIsNone(netdoctor._parse_ntp_timestamp(b"\x00" * 10))
+
+        with mock.patch.object(netdoctor, "query_ntp_offset", return_value=(0.2, 18, "")):
+            res_ok = netdoctor.check_clock_drift()
+        self.assertEqual(res_ok.status, OK)
+        self.assertEqual(res_ok.meta["source"], "ntp")
+
+        with mock.patch.object(netdoctor, "query_ntp_offset", return_value=(42.5, 22, "")):
+            res_warn = netdoctor.check_clock_drift()
+        self.assertEqual(res_warn.status, WARN)
+        self.assertIn("42.5s fast", res_warn.detail)
+
+        # Fallback to HTTP Date header when UDP/123 is blocked
+        with mock.patch.object(netdoctor, "query_ntp_offset", return_value=(None, 2500, "timeout")), \
+                mock.patch.object(netdoctor, "_query_http_clock_offset", return_value=(-0.4, 95, "")):
+            res_http = netdoctor.check_clock_drift()
+        self.assertEqual(res_http.status, OK)
+        self.assertEqual(res_http.meta["source"], "http")
+
+    def test_clock_drift_diagnosis_prioritized_on_https_failure(self):
+        rs = results(https=WARN)
+        rs.append(CheckResult("clock", "Clock drift (NTP)", WARN, "clock is 180.0s fast", meta={"offset_sec": 180.0}))
+        d = diagnose(rs, system="Windows")
+        self.assertEqual(d.layer, "clock_drift")
+        self.assertTrue(any("w32tm /resync" in s for s in d.steps))
+
+    def test_check_mtu_1500_1400_and_blocked(self):
+        with mock.patch.object(netdoctor, "_ping_df", return_value=True):
+            self.assertEqual(netdoctor.check_mtu().status, OK)
+            self.assertEqual(netdoctor.check_mtu().meta["mtu"], 1500)
+
+        with mock.patch.object(netdoctor, "_ping_df", side_effect=[False, True]):
+            res = netdoctor.check_mtu()
+            self.assertEqual(res.status, WARN)
+            self.assertEqual(res.meta["mtu"], 1400)
+            self.assertTrue(res.meta["fragmented"])
+
+        with mock.patch.object(netdoctor, "_ping_df", return_value=False):
+            res_b = netdoctor.check_mtu()
+            self.assertEqual(res_b.status, WARN)
+            self.assertIsNone(res_b.meta["mtu"])
+
+    def test_parse_cf_trace_and_check_public_ip(self):
+        sample = "fl=10f\nip=203.0.113.42\ncolo=IST\ntls=TLSv1.3\n"
+        self.assertEqual(netdoctor._parse_cf_trace(sample)["ip"], "203.0.113.42")
+        self.assertEqual(netdoctor._parse_cf_trace(sample)["colo"], "IST")
+
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value.read.return_value = sample.encode("utf-8")
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+            res = netdoctor.check_public_ip()
+        self.assertEqual(res.status, OK)
+        self.assertIn("203.0.113.42", res.detail)
+        self.assertIn("IST", res.detail)
+
+    def test_parse_vpn_interfaces_cross_platform(self):
+        mac_out = (
+            "en0: flags=8863<UP>\n\tinet 192.168.1.10\n"
+            "utun0: flags=8051<UP>\n\tinet6 fe80::1\n"
+            "utun4: flags=8051<UP>\n\tinet 10.8.0.2 --> 10.8.0.1\n"
+        )
+        self.assertEqual(netdoctor._parse_vpn_interfaces_output(mac_out, "Darwin"), ["utun4"])
+
+        lin_out = (
+            "2: eth0    inet 192.168.1.10/24\n"
+            "5: wg0    inet 10.10.0.2/24\n"
+            "6: tailscale0    inet 100.64.1.2/32\n"
+        )
+        self.assertEqual(netdoctor._parse_vpn_interfaces_output(lin_out, "Linux"), ["wg0", "tailscale0"])
+
+        win_out = (
+            "Ethernet adapter Ethernet:\n"
+            "Unknown adapter Tailscale:\n"
+            "PPP adapter Corporate OpenVPN:\n"
+        )
+        self.assertEqual(
+            netdoctor._parse_vpn_interfaces_output(win_out, "Windows"),
+            ["Tailscale", "Corporate OpenVPN"],
+        )
 
 
 if __name__ == "__main__":

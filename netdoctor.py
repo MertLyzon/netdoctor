@@ -18,6 +18,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 import platform
@@ -37,10 +38,10 @@ import urllib.error
 from urllib.parse import urlparse, urlsplit, urlunsplit
 import urllib.request
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 OK, FAIL, WARN, SKIP = "ok", "fail", "warn", "skip"
-USER_AGENT = "netdoctor/1.2 (+https://github.com/MertLyzon/netdoctor)"
+USER_AGENT = "netdoctor/1.3 (+https://github.com/MertLyzon/netdoctor)"
 DEFAULT_URL = "https://www.gstatic.com/generate_204"
 CAPTIVE_URL = "http://connectivitycheck.gstatic.com/generate_204"
 DEFAULT_TIMEOUT = 3.0
@@ -49,6 +50,10 @@ IPV6_PROBE_HOST = "2606:4700:4700::1111"
 PUBLIC_DNS_SERVERS = ("1.1.1.1", "8.8.8.8")
 JITTER_WARN_MS = 30.0
 LOSS_WARN_PCT = 10.0
+NTP_SERVER = "time.cloudflare.com"
+NTP_EPOCH_DELTA = 2208988800
+CLOCK_WARN_SEC = 5.0
+CF_TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
 
 PROXY_ENV_KEYS = (
     "HTTP_PROXY",
@@ -724,6 +729,198 @@ def diff_snapshots(baseline: dict, current: dict) -> list[dict]:
     return changes
 
 
+# ------------------------------------------------------------ v1.3 diagnostics
+def _parse_ntp_timestamp(packet: bytes) -> Optional[float]:
+    """Parse transmit timestamp (bytes 40..48) from a 48-byte RFC-5905 SNTP reply."""
+    if len(packet) < 48:
+        return None
+    sec, frac = struct.unpack("!II", packet[40:48])
+    if sec == 0:
+        return None
+    return (sec - NTP_EPOCH_DELTA) + (frac / 2**32)
+
+
+def query_ntp_offset(server: str = NTP_SERVER, timeout: float = 2.5) -> tuple[Optional[float], int, str]:
+    """Query NTP server over UDP/123 and return (offset_seconds, latency_ms, err)."""
+    start = time.perf_counter()
+    packet = b"\x1b" + 47 * b"\x00"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            t1 = time.time()
+            sock.sendto(packet, (server, 123))
+            resp, _ = sock.recvfrom(512)
+            t4 = time.time()
+        ms = _elapsed_ms(start)
+        server_ts = _parse_ntp_timestamp(resp)
+        if server_ts is None:
+            return None, ms, "invalid NTP response"
+        local_mid = (t1 + t4) / 2.0
+        return local_mid - server_ts, ms, ""
+    except (OSError, ValueError) as exc:
+        return None, _elapsed_ms(start), str(exc)
+
+
+def _query_http_clock_offset(url: str = DEFAULT_URL, timeout: float = 2.5) -> tuple[Optional[float], int, str]:
+    start = time.perf_counter()
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            date_hdr = resp.headers.get("Date", "") if resp.headers else ""
+        ms = _elapsed_ms(start)
+        if not date_hdr:
+            return None, ms, "no Date header returned"
+        remote_dt = parsedate_to_datetime(date_hdr)
+        if remote_dt.tzinfo is None:
+            remote_dt = remote_dt.replace(tzinfo=timezone.utc)
+        offset = time.time() - remote_dt.timestamp()
+        return offset, ms, ""
+    except (urllib.error.URLError, OSError, ValueError, TypeError) as exc:
+        return None, _elapsed_ms(start), str(exc)
+
+
+def check_clock_drift(timeout: float = 2.5) -> CheckResult:
+    """Check system clock skew via SNTP (UDP/123) with HTTPS Date header fallback."""
+    label = "Clock drift (NTP)"
+    offset, ms, err = query_ntp_offset(timeout=timeout)
+    source = "ntp"
+    if offset is None:
+        offset, ms, http_err = _query_http_clock_offset(timeout=timeout)
+        source = "http"
+        if offset is None:
+            return CheckResult("clock", label, WARN, f"could not verify clock (ntp: {err}; http: {http_err})",
+                               latency_ms=ms, meta={"source": "none"})
+
+    rounded = round(offset, 2)
+    direction = "fast" if rounded > 0 else "slow"
+    meta = {"offset_sec": rounded, "source": source}
+    if abs(rounded) > CLOCK_WARN_SEC:
+        return CheckResult(
+            "clock",
+            label,
+            WARN,
+            f"clock is {abs(rounded):.1f}s {direction} via {source} — can break TLS/Kerberos/MFA",
+            latency_ms=ms,
+            meta=meta,
+        )
+    return CheckResult("clock", label, OK, f"offset {rounded:+.1f}s via {source} (within {CLOCK_WARN_SEC:.0f}s)",
+                       latency_ms=ms, meta=meta)
+
+
+def _ping_df(host: str, payload_size: int, timeout: float = 2.0) -> bool:
+    """Send a single ICMP echo with Don't Fragment flag set."""
+    system = platform.system()
+    wait_ms = max(500, int(timeout * 1000))
+    wait_s = max(1, int(round(timeout)))
+    if system == "Windows":
+        cmd = ["ping", "-f", "-l", str(payload_size), "-n", "1", "-w", str(wait_ms), host]
+    elif system == "Darwin":
+        cmd = ["ping", "-D", "-s", str(payload_size), "-c", "1", "-W", str(wait_ms), host]
+    else:
+        cmd = ["ping", "-M", "do", "-s", str(payload_size), "-c", "1", "-W", str(wait_s), host]
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=max(4, timeout + 3)).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def check_mtu(target: str = "1.1.1.1", timeout: float = 2.0) -> CheckResult:
+    """Verify Path MTU 1500 (1472 payload) and 1400 (1372 payload) with DF set."""
+    label = f"Path MTU ({target})"
+    start = time.perf_counter()
+    if _ping_df(target, 1472, timeout=timeout):
+        return CheckResult("mtu", label, OK, f"1500-byte MTU passes cleanly to {target}",
+                           latency_ms=_elapsed_ms(start), meta={"mtu": 1500})
+    if _ping_df(target, 1372, timeout=timeout):
+        return CheckResult("mtu", label, WARN,
+                           f"1500 MTU fragmented, 1400 passes — VPN/PPPoE overhead or MSS clamping needed",
+                           latency_ms=_elapsed_ms(start), meta={"mtu": 1400, "fragmented": True})
+    return CheckResult("mtu", label, WARN, f"DF ping blocked or MTU below 1400 (ICMP may be filtered)",
+                       latency_ms=_elapsed_ms(start), meta={"mtu": None})
+
+
+def _parse_cf_trace(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def check_public_ip(timeout: float = DEFAULT_TIMEOUT) -> CheckResult:
+    """Opt-in public egress IP and Cloudflare edge colo lookup."""
+    label = "Public IP (egress)"
+    start = time.perf_counter()
+    req = urllib.request.Request(CF_TRACE_URL, method="GET", headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read(2048).decode("utf-8", errors="replace")
+        ms = _elapsed_ms(start)
+        info = _parse_cf_trace(text)
+        ip = info.get("ip", "")
+        colo = info.get("colo", "")
+        if not ip:
+            return CheckResult("public_ip", label, WARN, "could not parse egress IP from trace response", latency_ms=ms)
+        extra = f" (colo: {colo})" if colo else ""
+        return CheckResult("public_ip", label, OK, f"{ip}{extra}", latency_ms=ms,
+                           meta={"public_ip": ip, "colo": colo})
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return CheckResult("public_ip", label, WARN, f"egress IP lookup failed ({exc})", latency_ms=_elapsed_ms(start))
+
+
+def _parse_vpn_interfaces_output(output: str, system: str) -> list[str]:
+    """Detect active VPN/tunnel interface names from local OS command output."""
+    found: list[str] = []
+    if system == "Darwin":
+        current = ""
+        for line in output.splitlines():
+            m = re.match(r"^([a-zA-Z0-9]+):\s", line)
+            if m:
+                current = m.group(1)
+            elif current and re.match(r"^(utun\d+|ppp\d+)$", current) and re.search(r"^\s+inet\s+\d+\.\d+\.\d+\.\d+", line):
+                if current not in found:
+                    found.append(current)
+    elif system == "Linux":
+        for line in output.splitlines():
+            m = re.search(r"^\d+:\s+(tun\d+|wg\d+|tailscale\d+|ppp\d+)\b", line)
+            if m and m.group(1) not in found:
+                found.append(m.group(1))
+    elif system == "Windows":
+        for line in output.splitlines():
+            m = re.match(r"^\s*(?:Ethernet|PPP|Unknown)?\s*adapter\s+(.+):$", line, re.I)
+            if m:
+                name = m.group(1).strip()
+                if re.search(r"WireGuard|Tailscale|OpenVPN|AnyConnect|Fortinet|GlobalProtect|PPP", name, re.I):
+                    if name not in found:
+                        found.append(name)
+    return found
+
+
+def detect_vpn_interfaces() -> list[str]:
+    """Best-effort read-only local VPN/tunnel interface detection."""
+    system = platform.system()
+    try:
+        if system == "Darwin":
+            out = run(["ifconfig"], timeout=3)
+        elif system == "Linux":
+            out = run(["ip", "-o", "addr", "show"], timeout=3)
+        elif system == "Windows":
+            out = run(["ipconfig"], timeout=3)
+        else:
+            return []
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return _parse_vpn_interfaces_output(out, system)
+
+
+def clock_sync_hint(system: str) -> str:
+    return {
+        "Windows": "w32tm /resync",
+        "Darwin": "sudo sntp -sS time.apple.com",
+    }.get(system, "timedatectl status   (or sudo chronyc makestep)")
+
+
 def _run_tcp_checks(tcp_specs: list, timeout: float) -> list[CheckResult]:
     if not tcp_specs:
         return []
@@ -748,6 +945,9 @@ def run_checks(
     jitter: bool = False,
     burst: int = 5,
     trace: bool = False,
+    clock: bool = False,
+    mtu: bool = False,
+    public_ip: bool = False,
 ) -> list:
     results = [check_local_ip()]
     if results[0].status == FAIL and not run_all:  # nothing above layer 3 can work
@@ -780,14 +980,18 @@ def run_checks(
                 https_res.meta["captive_portal"] = portal
                 https_res.detail += f"; captive portal detected ({portal})"
         results.extend([dns_res, https_res])
-        if dns_compare or dns_res.status == FAIL:
-            # Automatically compare public DNS when requested or when system DNS failed
-            if dns_compare:
-                results.append(check_dns_compare(host, system_ip=dns_res.meta.get("ip"), timeout=min(timeout, 3.0)))
+        if dns_compare:
+            results.append(check_dns_compare(host, system_ip=dns_res.meta.get("ip"), timeout=min(timeout, 3.0)))
         if check_v6:
             results.append(check_ipv6(host, timeout=timeout))
         if jitter:
             results.append(check_jitter(count=burst, timeout=timeout))
+        if mtu:
+            results.append(check_mtu(timeout=min(timeout, 3.0)))
+        if clock:
+            results.append(check_clock_drift(timeout=min(timeout, 3.0)))
+        if public_ip:
+            results.append(check_public_ip(timeout=min(timeout, 4.0)))
         if trace:
             results.append(check_trace(target="1.1.1.1"))
 
@@ -851,6 +1055,13 @@ def diagnose(results: list, system: Optional[str] = None) -> Diagnosis:
             "Open a plain http:// page (e.g. http://neverssl.com) in a browser to complete the Wi-Fi login.",
             "If this is a headless or kiosk device, ask the network admin to allowlist its MAC address.",
             "Re-run netdoctor after signing in."])
+    clk = by.get("clock")
+    if clk and clk.status == WARN and abs((clk.meta or {}).get("offset_sec") or 0) > CLOCK_WARN_SEC and https and https.status in (WARN, FAIL):
+        off = (clk.meta or {}).get("offset_sec", 0)
+        return Diagnosis("clock_drift", f"The system clock is skewed ({off:+.1f}s), which breaks TLS certificates, MFA, and Kerberos.", [
+            f"Resync the system clock: {clock_sync_hint(system)}",
+            "Ensure outbound UDP port 123 (NTP) is not blocked by a firewall.",
+            "Re-run netdoctor after the clock is synchronized."])
     if https and https.status == WARN and "TLS certificate" in https.detail and ("expires in" in https.detail or "expired" in https.detail):
         return Diagnosis("https_cert", f"The network works, but the HTTPS certificate is expired or expiring soon.", [
             "Notify the site or service owner to renew the TLS certificate immediately.",
@@ -906,6 +1117,8 @@ LAYER_MAP = {
     "https": "HTTPS",
     "https_cert": "HTTPS",
     "captive_portal": "Captive Portal",
+    "clock_drift": "Clock Drift",
+    "mtu": "MTU",
     "ipv6": "IPv6",
 }
 
@@ -922,13 +1135,22 @@ def term_width() -> int:
     return min(shutil.get_terminal_size((100, 24)).columns, 100)
 
 
-def _format_env_line(proxy_env: Optional[dict]) -> str:
-    if not proxy_env:
-        return ""
-    return "Environment: " + ", ".join(f"{k}={v}" for k, v in proxy_env.items())
+def _format_env_line(proxy_env: Optional[dict], vpn_interfaces: Optional[list] = None) -> str:
+    parts = []
+    if proxy_env:
+        parts.extend(f"{k}={v}" for k, v in proxy_env.items())
+    if vpn_interfaces:
+        parts.append("VPN=" + ", ".join(vpn_interfaces))
+    return ("Environment: " + ", ".join(parts)) if parts else ""
 
 
-def print_report(results: list, diag: Diagnosis, color: bool, proxy_env: Optional[dict] = None) -> None:
+def print_report(
+    results: list,
+    diag: Diagnosis,
+    color: bool,
+    proxy_env: Optional[dict] = None,
+    vpn_interfaces: Optional[list] = None,
+) -> None:
     width = term_width()
     has_latency = any(r.latency_ms is not None for r in results)
     if has_latency:
@@ -939,7 +1161,7 @@ def print_report(results: list, diag: Diagnosis, color: bool, proxy_env: Optiona
         indent = 36  # "  [STAT] " (9) + label (26) + " " (1)
 
     print("netdoctor: checking the network from the bottom up\n")
-    env_line = _format_env_line(proxy_env)
+    env_line = _format_env_line(proxy_env, vpn_interfaces)
     if env_line:
         print(textwrap.fill(env_line, width=width, break_long_words=False))
         print()
@@ -961,7 +1183,12 @@ def print_report(results: list, diag: Diagnosis, color: bool, proxy_env: Optiona
                             break_long_words=False, break_on_hyphens=False))
 
 
-def format_markdown(results: list, diag: Diagnosis, proxy_env: Optional[dict] = None) -> str:
+def format_markdown(
+    results: list,
+    diag: Diagnosis,
+    proxy_env: Optional[dict] = None,
+    vpn_interfaces: Optional[list] = None,
+) -> str:
     """Format a ticket-ready Markdown diagnostic report."""
     host = socket.gethostname()
     os_info = f"{platform.system()} {platform.release()}"
@@ -976,6 +1203,8 @@ def format_markdown(results: list, diag: Diagnosis, proxy_env: Optional[dict] = 
     if proxy_env:
         env_summary = ", ".join(f"`{k}={v}`" for k, v in proxy_env.items())
         lines.append(f"- **Environment:** {env_summary}")
+    if vpn_interfaces:
+        lines.append(f"- **VPN Interfaces:** {', '.join(f'`{v}`' for v in vpn_interfaces)}")
     lines.extend([
         "",
         "| Status | Layer | Latency | Detail |",
@@ -1100,13 +1329,19 @@ def watch_loop(
     return last_exit
 
 
-def build_report_payload(results: list, diag: Diagnosis, proxy_env: Optional[dict] = None) -> dict:
+def build_report_payload(
+    results: list,
+    diag: Diagnosis,
+    proxy_env: Optional[dict] = None,
+    vpn_interfaces: Optional[list] = None,
+) -> dict:
     return {
         "version": __version__,
         "timestamp": _now_iso(),
         "hostname": socket.gethostname(),
         "platform": f"{platform.system()} {platform.release()}",
         "proxy_env": proxy_env or {},
+        "vpn_interfaces": vpn_interfaces if vpn_interfaces is not None else [],
         "results": [asdict(r) for r in results],
         "diagnosis": asdict(diag),
     }
@@ -1139,6 +1374,12 @@ def main(argv=None) -> int:
                    help="run a short burst probe to measure RTT jitter and packet loss")
     p.add_argument("--burst", type=int, default=5, metavar="N",
                    help="probe count for --jitter, 2..20 (default: %(default)s)")
+    p.add_argument("--clock", action="store_true",
+                   help="check system clock drift via NTP (UDP/123) with HTTPS Date fallback")
+    p.add_argument("--mtu", action="store_true",
+                   help="check Path MTU (1500 / 1400 bytes) with Don't Fragment ping")
+    p.add_argument("--public-ip", action="store_true",
+                   help="opt-in lookup of public egress IP and edge colo")
     p.add_argument("--trace", action="store_true",
                    help="include a lightweight OS traceroute/tracert hop summary")
     p.add_argument("--all", action="store_true", dest="run_all",
@@ -1210,6 +1451,7 @@ def main(argv=None) -> int:
         )
 
     proxy_env = detect_proxy_env()
+    vpn_interfaces = detect_vpn_interfaces()
     results = run_checks(
         tcp_specs,
         args.url,
@@ -1220,9 +1462,12 @@ def main(argv=None) -> int:
         jitter=args.jitter,
         burst=args.burst,
         trace=args.trace,
+        clock=args.clock,
+        mtu=args.mtu,
+        public_ip=args.public_ip,
     )
     diag = diagnose(results)
-    payload = build_report_payload(results, diag, proxy_env=proxy_env)
+    payload = build_report_payload(results, diag, proxy_env=proxy_env, vpn_interfaces=vpn_interfaces)
 
     diff_changes: Optional[list[dict]] = None
     if args.diff:
@@ -1247,7 +1492,7 @@ def main(argv=None) -> int:
     elif args.json:
         print(json.dumps(payload, indent=2))
     elif args.markdown:
-        print(format_markdown(results, diag, proxy_env=proxy_env), end="")
+        print(format_markdown(results, diag, proxy_env=proxy_env, vpn_interfaces=vpn_interfaces), end="")
         if diff_changes is not None:
             print(f"\n**Diff vs `{args.diff}`:**")
             if not diff_changes:
@@ -1256,7 +1501,7 @@ def main(argv=None) -> int:
                 for ch in diff_changes:
                     print(f"- {ch['detail']}")
     else:
-        print_report(results, diag, color, proxy_env=proxy_env)
+        print_report(results, diag, color, proxy_env=proxy_env, vpn_interfaces=vpn_interfaces)
         if diff_changes is not None:
             print_diff(diff_changes, args.diff, color)
     return 0 if diag.layer == "none" else 1

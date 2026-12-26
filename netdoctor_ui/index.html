@@ -370,7 +370,7 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">nd</div>
         <span class="brand-name">netdoctor</span>
-        <span class="pill" id="versionPill">v1.2.0</span>
+        <span class="pill" id="versionPill">v1.3.0</span>
         <span class="pill"><span class="pill-dot"></span>100% Local</span>
       </div>
       <div class="top-actions">
@@ -412,6 +412,9 @@
         <div class="chip-group" role="group" aria-label="Diagnostic modules">
           <button class="opt-chip" id="optDnsCompare" type="button" aria-pressed="false">DNS Compare</button>
           <button class="opt-chip" id="optJitter" type="button" aria-pressed="false">Jitter &amp; Loss</button>
+          <button class="opt-chip" id="optClock" type="button" aria-pressed="false">Clock Drift</button>
+          <button class="opt-chip" id="optMtu" type="button" aria-pressed="false">MTU 1500</button>
+          <button class="opt-chip" id="optPublicIp" type="button" aria-pressed="false">Public IP</button>
           <button class="opt-chip" id="optTrace" type="button" aria-pressed="false">Path Trace</button>
           <button class="opt-chip" id="optIpv6" type="button" aria-pressed="false">IPv6</button>
         </div>
@@ -536,6 +539,9 @@
       return {
         dns_compare: $('optDnsCompare').getAttribute('aria-pressed') === 'true',
         jitter: $('optJitter').getAttribute('aria-pressed') === 'true',
+        clock: $('optClock').getAttribute('aria-pressed') === 'true',
+        mtu: $('optMtu').getAttribute('aria-pressed') === 'true',
+        public_ip: $('optPublicIp').getAttribute('aria-pressed') === 'true',
         trace: $('optTrace').getAttribute('aria-pressed') === 'true',
         ipv6: $('optIpv6').getAttribute('aria-pressed') === 'true',
         tcp: [...state.tcpTargets],
@@ -599,11 +605,14 @@
       $('ladderSub').textContent = `Last run ${new Date(timestamp).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })} · click any layer to inspect`;
     }
 
-    function renderEnv(proxyEnv) {
-      const entries = Object.entries(proxyEnv || {});
+    function renderEnv(proxyEnv, vpnIfaces) {
+      const parts = Object.entries(proxyEnv || {}).map(([k, v]) => `${k}=${v}`);
+      if (Array.isArray(vpnIfaces) && vpnIfaces.length) {
+        parts.push(`VPN=${vpnIfaces.join(', ')}`);
+      }
       const el = $('envStrip');
-      if (!entries.length) { el.classList.remove('show'); el.textContent = ''; return; }
-      el.textContent = 'Environment: ' + entries.map(([k, v]) => `${k}=${v}`).join(' · ');
+      if (!parts.length) { el.classList.remove('show'); el.textContent = ''; return; }
+      el.textContent = 'Environment: ' + parts.join(' · ');
       el.classList.add('show');
     }
 
@@ -754,7 +763,7 @@
         $('versionPill').textContent = `v${data.payload.version}`;
 
         renderHero(data.health, data.payload.diagnosis, data.payload.timestamp);
-        renderEnv(data.payload.proxy_env);
+        renderEnv(data.payload.proxy_env, data.payload.vpn_interfaces);
         renderLadder(data.payload.results, data.payload.diagnosis.layer);
         renderFix(data.payload.diagnosis, data.health.tone);
 

@@ -79,6 +79,8 @@ def compute_health_score(results: list, diag: netdoctor.Diagnosis) -> dict:
         score = min(score, 40)
     elif diag.layer == "https_cert":
         score = min(score, 75)
+    elif diag.layer == "clock_drift":
+        score = min(score, 60)
 
     score = max(0, min(100, int(round(score))))
     if score >= 85 and diag.layer == "none":
@@ -139,6 +141,9 @@ def _validate_run_payload(data: object) -> tuple[dict | None, str]:
         "dns_compare": bool(data.get("dns_compare", False)),
         "jitter": bool(data.get("jitter", False)),
         "trace": bool(data.get("trace", False)),
+        "clock": bool(data.get("clock", False)),
+        "mtu": bool(data.get("mtu", False)),
+        "public_ip": bool(data.get("public_ip", False)),
         "run_all": bool(data.get("run_all", False)),
         "site_id": site_id,
     }, ""
@@ -219,6 +224,7 @@ def _make_handler(ui_dir: Path | None = None):
                     self._send_json({"error": err}, status=400)
                     return
                 proxy_env = netdoctor.detect_proxy_env()
+                vpn_interfaces = netdoctor.detect_vpn_interfaces()
                 results = netdoctor.run_checks(
                     opts["tcp"],
                     opts["url"],
@@ -229,11 +235,14 @@ def _make_handler(ui_dir: Path | None = None):
                     jitter=opts["jitter"],
                     burst=opts["burst"],
                     trace=opts["trace"],
+                    clock=opts["clock"],
+                    mtu=opts["mtu"],
+                    public_ip=opts["public_ip"],
                 )
                 diag = netdoctor.diagnose(results)
-                payload = netdoctor.build_report_payload(results, diag, proxy_env=proxy_env)
+                payload = netdoctor.build_report_payload(results, diag, proxy_env=proxy_env, vpn_interfaces=vpn_interfaces)
                 health = compute_health_score(results, diag)
-                markdown = netdoctor.format_markdown(results, diag, proxy_env=proxy_env)
+                markdown = netdoctor.format_markdown(results, diag, proxy_env=proxy_env, vpn_interfaces=vpn_interfaces)
                 jsonl = netdoctor.format_ticket_lens_jsonl(results, diag, site_id=opts["site_id"])
                 self._send_json({
                     "payload": payload,

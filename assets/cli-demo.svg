@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 440" width="780" height="440" role="img" aria-label="netdoctor CLI terminal output">
+  <rect width="780" height="440" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <path d="M 10 0 H 770 A 10 10 0 0 1 780 10 V 34 H 0 V 10 A 10 10 0 0 1 10 0 Z" fill="#161b22"/>
+  <line x1="0" y1="34" x2="780" y2="34" stroke="#30363d" stroke-width="1"/>
+  <circle cx="19" cy="17" r="5" fill="#ff5f56"/>
+  <circle cx="36" cy="17" r="5" fill="#ffbd2e"/>
+  <circle cx="53" cy="17" r="5" fill="#27c93f"/>
+  <text x="390" y="21" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">netdoctor — zsh</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">
+    <text x="22" y="64" fill="#3fb950">$</text>
+    <text x="37" y="64" fill="#f0f6fc">python3 netdoctor.py --dns-compare --jitter --clock --mtu</text>
+
+    <text x="22" y="92" fill="#c9d1d9">netdoctor: checking the network from the bottom up</text>
+
+    <text x="22" y="130" fill="#8b949e">[</text><text x="29" y="130" fill="#3fb950">OK  </text><text x="58" y="130" fill="#8b949e">]</text>
+    <text x="72" y="130" fill="#e6edf3">Local IP address</text>
+    <text x="328" y="130" fill="#c9d1d9">192.168.1.110</text>
+
+    <text x="22" y="154" fill="#8b949e">[</text><text x="29" y="154" fill="#3fb950">OK  </text><text x="58" y="154" fill="#8b949e">]</text>
+    <text x="72" y="154" fill="#e6edf3">Gateway (router)</text>
+    <text x="310" y="154" text-anchor="end" fill="#8b949e">4ms</text>
+    <text x="328" y="154" fill="#c9d1d9">192.168.1.1 answers ping</text>
+
+    <text x="22" y="178" fill="#8b949e">[</text><text x="29" y="178" fill="#3fb950">OK  </text><text x="58" y="178" fill="#8b949e">]</text>
+    <text x="72" y="178" fill="#e6edf3">Internet by IP (no DNS)</text>
+    <text x="310" y="178" text-anchor="end" fill="#8b949e">15ms</text>
+    <text x="328" y="178" fill="#c9d1d9">reached 1.1.1.1:443</text>
+
+    <text x="22" y="202" fill="#8b949e">[</text><text x="29" y="202" fill="#3fb950">OK  </text><text x="58" y="202" fill="#8b949e">]</text>
+    <text x="72" y="202" fill="#e6edf3">DNS resolution</text>
+    <text x="310" y="202" text-anchor="end" fill="#8b949e">11ms</text>
+    <text x="328" y="202" fill="#c9d1d9">www.gstatic.com -&gt; 142.251.157.120</text>
+
+    <text x="22" y="226" fill="#8b949e">[</text><text x="29" y="226" fill="#3fb950">OK  </text><text x="58" y="226" fill="#8b949e">]</text>
+    <text x="72" y="226" fill="#e6edf3">HTTPS request</text>
+    <text x="310" y="226" text-anchor="end" fill="#8b949e">107ms</text>
+    <text x="328" y="226" fill="#c9d1d9">www.gstatic.com HTTP 204 (cert ok, 57d left)</text>
+
+    <text x="22" y="250" fill="#8b949e">[</text><text x="29" y="250" fill="#3fb950">OK  </text><text x="58" y="250" fill="#8b949e">]</text>
+    <text x="72" y="250" fill="#e6edf3">DNS compare</text>
+    <text x="310" y="250" text-anchor="end" fill="#8b949e">26ms</text>
+    <text x="328" y="250" fill="#c9d1d9">1.1.1.1 (21ms), 8.8.8.8 (32ms) agree</text>
+
+    <text x="22" y="274" fill="#8b949e">[</text><text x="29" y="274" fill="#3fb950">OK  </text><text x="58" y="274" fill="#8b949e">]</text>
+    <text x="72" y="274" fill="#e6edf3">Jitter &amp; loss</text>
+    <text x="310" y="274" text-anchor="end" fill="#8b949e">17ms</text>
+    <text x="328" y="274" fill="#c9d1d9">min/avg/max 11/17.4/25 ms, loss 0.0%</text>
+
+    <text x="22" y="298" fill="#8b949e">[</text><text x="29" y="298" fill="#d29922">WARN</text><text x="58" y="298" fill="#8b949e">]</text>
+    <text x="72" y="298" fill="#e6edf3">Path MTU (1.1.1.1)</text>
+    <text x="310" y="298" text-anchor="end" fill="#8b949e">4067ms</text>
+    <text x="328" y="298" fill="#e3b341">1500 MTU fragmented, 1400 passes (PPPoE/VPN)</text>
+
+    <text x="22" y="322" fill="#8b949e">[</text><text x="29" y="322" fill="#3fb950">OK  </text><text x="58" y="322" fill="#8b949e">]</text>
+    <text x="72" y="322" fill="#e6edf3">Clock drift (NTP)</text>
+    <text x="310" y="322" text-anchor="end" fill="#8b949e">28ms</text>
+    <text x="328" y="322" fill="#c9d1d9">offset +0.0s via ntp (within 5s)</text>
+
+    <text x="22" y="364" fill="#f0f6fc" font-weight="700">Result: All checked layers work.</text>
+    <text x="36" y="389" fill="#8b949e">1. If one app still fails, the problem is in the app or its server, not the network.</text>
+    <text x="36" y="412" fill="#8b949e">2. Use --tcp host:port to test the exact server and port the app needs.</text>
+  </g>
+</svg>

@@ -2,6 +2,14 @@
 
 All notable changes to **netdoctor** are documented here.
 
+## [1.3.0] — 2026-12-26
+- **Clock drift check (`--clock`):** Pure-Python SNTP (UDP/123) check with HTTPS `Date:` header fallback. Flags skew `>5s` and prioritizes a dedicated `clock_drift` diagnosis when TLS/HTTPS fails or warns.
+- **Path MTU check (`--mtu`):** Cross-platform Don't Fragment ping (`1472` / `1372` payload) to catch PPPoE/VPN fragmentation and missing MSS clamping.
+- **Opt-in public egress IP (`--public-ip`):** Disabled by default for privacy; queries `https://1.1.1.1/cdn-cgi/trace` only when requested.
+- **Local VPN/tunnel detection:** Best-effort read-only detection of active `utun`/`wg`/`tun`/`tailscale`/`ppp`/VPN adapters included in terminal, Markdown, JSON, and UI environment banners.
+- **Authentic documentation visuals:** Replaced marketing banner SVG and 9.7 MB `.mov` recording with a real `netdoctor` terminal capture (`assets/cli-demo.svg`) and a real screenshot of the live local Web UI (`assets/ui-preview.png`).
+- **Dual-track QA verified:** 48 standalone CLI tests + 13 Web UI tests (`61/61` passing under `python3 -W error`).
+
 ## [1.2.0] — 2026-12-26
 - **Optional Local Web UI (`netdoctor --ui` / `netdoctor-ui`):** Built as a zero-dependency companion package (`netdoctor_ui/`) while keeping `netdoctor.py` 100% standalone for single-file CLI users.
 - **Human-centric 4-layer UX:**
